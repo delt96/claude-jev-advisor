@@ -207,6 +207,21 @@ test('an untracked file, a change or an ignored file outside build folders keeps
   }
 });
 
+test('an ignored file under a build-named folder that git does not ignore keeps the folder', WINDOWS_ONLY, () => {
+  const repo = makeRepo();
+  try {
+    commit(repo, '.gitignore', '.env\nobj/\n');
+    commit(repo, 'src/a.ts', 'a');
+    const src = path.join(repo, 'src');
+    write(path.join(src, 'deep', 'obj', 'x.dll'));
+    assert.deepEqual(folderRecovery(src), { lift: 'git' });
+    write(path.join(src, 'bin', '.env'));
+    assert.deepEqual(folderRecovery(src), { lift: null, note: { kind: 'untracked', path: 'bin/.env' } });
+  } finally {
+    cleanup(repo);
+  }
+});
+
 test('a tracked file hidden by assume-unchanged or skip-worktree keeps the folder', WINDOWS_ONLY, () => {
   const repo = makeRepo();
   try {
