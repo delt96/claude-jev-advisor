@@ -110,7 +110,7 @@ It runs before every Bash and PowerShell tool call (`PreToolUse`, matcher `Bash|
 | Inside `%TEMP%`/`%TMP%` or `/tmp` | No decision. Claude Code's normal permission handling applies. |
 | A path with a `.superpowers` folder in it | No decision |
 | A path that does not exist | No decision |
-| A git-ignored path inside a build folder (`target`, `build`, `dist`, `out`, `node_modules`, `coverage`, `__pycache__`, `.pytest_cache`, `.gradle`, `.next`, `.nuxt`, `.turbo`, `.cache`, `bin`, `obj`) | No decision |
+| A path inside a build folder (`target`, `build`, `dist`, `out`, `node_modules`, `coverage`, `__pycache__`, `.pytest_cache`, `.gradle`, `.next`, `.nuxt`, `.turbo`, `.cache`, `bin`, `obj`) that git ignores as a folder. A file git ignores by its own name, such as `.env` in a `bin` folder git does not ignore, still counts | No decision |
 | A PowerShell path on a drive that is not a file system (`Env:`, `Alias:`, `Function:`, `Variable:`, `HKCU:`, `HKLM:`, `Cert:`, `WSMan:`, `Registry::`) | No decision |
 | `Remove-Item … -WhatIf` | No decision |
 | A network path (`\\server\share\…`) | `ask`, without looking the path up |
@@ -155,7 +155,7 @@ First the hook checks whether every target can be restored. This is done by code
 |---|---|
 | A file in a git repository | It is tracked and unchanged, or its exact content is in some commit (`git log --all --find-object`). A file marked assume-unchanged or skip-worktree gets the content check. |
 | A file with an identical copy | The command itself names the copy (`diff repo.md vault.md`, then the delete), or copies one file onto the deleted one (`cp`, `copy`, `Copy-Item`, `cpi`). The copy is compared by content (CRLF against LF alone does not count as a difference), up to 2 MB, and is not itself a target, not inside a target folder and not a hard link of a target. A command that also deletes something the guard passes over (temp, `.superpowers`, build folders) never counts a copy. |
-| A folder in a repository | It is clean, its ignored files are only in the build folders above, and it holds no assume-unchanged or skip-worktree file and no nested repository or submodule. |
+| A folder in a repository | It is clean, its ignored files are only in build folders above that git ignores as folders, and it holds no assume-unchanged or skip-worktree file and no nested repository or submodule. |
 | A linked worktree | Its folder is the worktree root, it is clean (no changes, no untracked files, no ignored files outside the build folders, no assume-unchanged or skip-worktree file, no nested repository), and its `HEAD` is in another local or remote branch (merged). |
 | A folder outside git | It holds only merged linked worktrees or empty folders, one level deep and at most 10. |
 | A folder with its own `.git` folder | Never. It always asks. |

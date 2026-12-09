@@ -42,8 +42,15 @@ export function judgePath(p: string, pattern: string | null, ctx: Pick<ReadCtx, 
   if (ctx.tmpdirs.some((t) => isInside(p, t) || (narrowPattern && p.toLowerCase() === t.toLowerCase().replace(/\\+$/, '')))) return skip('temp');
   if (segments(p).includes('.superpowers')) return skip('superpowers');
   if (pattern === null && !ctx.probe.exists(p)) return skip('missing');
-  if (segments(p).some((s) => BUILD_DIRS.has(s)) && ctx.probe.isIgnored(p)) return skip('build');
+  if (insideIgnoredBuildDir(p, ctx.probe)) return skip('build');
   return { shown, path: pattern === null ? p : null };
+}
+
+// Only a build-named folder that git ignores itself is regenerated output: with .env ignored and bin/ not,
+// bin\.env is ignored but is no build output.
+function insideIgnoredBuildDir(p: string, probe: Probe): boolean {
+  const parts = p.split('\\');
+  return parts.some((part, i) => i > 0 && BUILD_DIRS.has(part.toLowerCase()) && probe.isIgnored(parts.slice(0, i + 1).join('\\')));
 }
 
 export function splitPattern(value: string, wildcard: RegExp): { dir: string; pattern: string } | null {

@@ -77,6 +77,19 @@ test('an ignored file outside build folders asks', () => {
   assert.equal(decision('rm -f .env', { ignored: () => true }), 'ask');
 });
 
+test('an ignored file under a build-named folder that git does not ignore asks', () => {
+  const onlyEnv = { ignored: (p: string) => p.toLowerCase().endsWith('.env') };
+  assert.equal(decision('rm -f bin/.env', onlyEnv), 'ask');
+  assert.equal(decision('rm -f C:/work/out/proj/.env', onlyEnv), 'ask');
+  assert.equal(decision('rm -rf bin', onlyEnv), 'ask');
+});
+
+test('an ignored build folder is asked about by its own path, not by the file under it', () => {
+  const { result, seen } = run('rm -f target/x/a.class', { ignored: (p) => p.toLowerCase().endsWith('\\target') });
+  assert.equal(result, null);
+  assert.deepEqual(seen.ignored, ['C:\\workspace\\proj\\target']);
+});
+
 test('git is asked only for paths inside build folders', () => {
   const { seen } = run('rm -f .env src/a.ts', { ignored: () => true });
   assert.deepEqual(seen.ignored, []);
@@ -292,7 +305,7 @@ test('a wildcard right under a root is read in that root, not in the current fol
 
 test('targets passed over without a decision are collected with the reason', () => {
   const skipped: Skipped[] = [];
-  const probe = { exists: (p: string) => !p.endsWith('missing.txt'), isIgnored: (p: string) => p.includes('\\dist\\') };
+  const probe = { exists: (p: string) => !p.endsWith('missing.txt'), isIgnored: (p: string) => /\\dist(\\|$)/.test(p) };
   const read = readBash('rm -f C:/Users/me/AppData/Local/Temp/x.txt .superpowers/a missing.txt dist/b.js', { cwd: PROJECT, home: 'C:\\Users\\me', tmpdirs: [TMP], env: {}, probe, skipped });
   assert.deepEqual(read.targets, []);
   assert.deepEqual(skipped, [

@@ -266,8 +266,10 @@ function isDirectory(p: string): boolean {
   }
 }
 
+// --ignored=matching lists a folder as one entry only when a pattern names that folder itself; the traditional mode
+// also folds a folder whose files are each ignored (bin/ holding only an ignored .env) into one entry.
 function insideRecovery(dir: string, prefix: string, git: GitRunner): Recovery {
-  const status = git(['-C', dir, 'status', '--porcelain', '-z', '--ignored', '--untracked-files=normal', '--ignore-submodules=none', '--', '.'], ICASE);
+  const status = git(['-C', dir, 'status', '--porcelain', '-z', '--ignored=matching', '--untracked-files=normal', '--ignore-submodules=none', '--', '.'], ICASE);
   if (status.status !== 0) return NOT_LIFTED;
   const list = entries(status.stdout);
   for (let i = 0; i < list.length; i++) {
@@ -277,7 +279,8 @@ function insideRecovery(dir: string, prefix: string, git: GitRunner): Recovery {
     if (!full.startsWith(prefix)) return NOT_LIFTED;
     const rel = full.slice(prefix.length) || win.basename(dir);
     if (code === '!!') {
-      if (!rel.split('/').some((segment) => BUILD_DIRS.has(segment.toLowerCase()))) return { lift: null, note: { kind: 'untracked', path: rel } };
+      const buildDir = full.endsWith('/') && BUILD_DIRS.has(full.slice(0, -1).split('/').pop()!.toLowerCase());
+      if (!buildDir) return { lift: null, note: { kind: 'untracked', path: rel } };
       continue;
     }
     return { lift: null, note: { kind: code === '??' ? 'untracked' : 'changed', path: rel } };
