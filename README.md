@@ -19,7 +19,7 @@ Not affiliated with Anthropic or TypeSafe.
 - Node.js 18 or later
 - Claude Code (the bottom-row display and the advice button use Claude Code mods, an early-access feature that may change between releases)
 - A TypeSafe API key for the `context` helper and for the Jev check of the `rm` helper, in `TYPESAFE_API_KEY` or in a key file (`--key-file`). Without a key, `rm` asks about every real file.
-- Windows for the `rm` helper. On other systems `install` skips it and says why. It reads PowerShell commands with Windows PowerShell, which comes with Windows, or with PowerShell 7 when `pwsh` is on `PATH`, the same one Claude Code uses. It was checked with Windows PowerShell 5.1; PowerShell 7 was not tested.
+- Windows for the `rm` helper. On other systems `install` skips it and says why. It reads PowerShell commands with Windows PowerShell, which comes with Windows, or with PowerShell 7 when `pwsh` is on `PATH`, the same one Claude Code uses. That includes the `pwsh.exe` app execution alias that the MSIX package (winget, Microsoft Store) puts in `%LOCALAPPDATA%\Microsoft\WindowsApps`. It was checked with Windows PowerShell 5.1 and PowerShell 7.7.
 
 ## Install
 

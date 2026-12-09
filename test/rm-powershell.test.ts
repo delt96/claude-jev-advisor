@@ -72,6 +72,8 @@ test('known variables and plain assignments are read, other variables and expres
   assert.match(await denied('Get-ChildItem | ForEach-Object { Remove-Item $_ }'), /a variable that cannot be worked out \(\$_\)/);
   assert.match(await denied('Remove-Item (Join-Path $a b)'), /an expression that cannot be worked out/);
   assert.match(await denied('Remove-Item @splat'), /an expression that cannot be worked out \(@splat\)/);
+  assert.match(await denied('$p = @{ Path = "C:\\data" }; ri @p -Recurse'), /an expression that cannot be worked out \(@p\)/);
+  assert.match(await denied('(Get-Item @p).Delete()'), /an expression that cannot be worked out \(@p\)/);
   assert.match(await denied('foreach ($f in 1) { $d = "C:\\x" }; Remove-Item $d'), /a variable that cannot be worked out/);
   assert.match(await denied('Remove-Item $foo'), /Example: Remove-Item -LiteralPath "C:\\full\\path\\file\.txt"/);
 });
