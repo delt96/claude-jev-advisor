@@ -92,9 +92,23 @@ function InOrder($ast) {
   return $true
 }
 
+# Windows PowerShell's static binder binds a splatted argument like any other; PowerShell 7's leaves it out, so
+# Remove-Item @p would bind no path at all there. Either way it can hold any parameter.
+function SplatOf($command) {
+  foreach ($e in $command.CommandElements) {
+    if ($e -is [System.Management.Automation.Language.VariableExpressionAst] -and $e.Splatted) { return $e }
+  }
+  return $null
+}
+
 function Bound($command) {
   $binding = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($command, $true)
   $out = @{ bindError = ($binding.BindingExceptions.Count -gt 0); whatIf = $false }
+  $splat = SplatOf $command
+  if ($null -ne $splat) {
+    $out.path = @{ dynamic = $splat.Extent.Text }
+    return $out
+  }
   foreach ($key in $binding.BoundParameters.Keys) {
     $result = $binding.BoundParameters[$key]
     switch ($key) {
@@ -147,6 +161,7 @@ $getItems = @('get-item', 'gi')
 # uses is trusted to be what it says; an item command with a computed path may be writing to function: or alias:.
 $itemCommands = @('set-item', 'si', 'new-item', 'ni', 'copy-item', 'cpi', 'copy', 'cp', 'rename-item', 'rni', 'ren', 'move-item', 'mi', 'mv', 'move')
 function ComputedTarget($command) {
+  if ($null -ne (SplatOf $command)) { return $true }
   $binding = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($command, $true)
   if ($binding.BindingExceptions.Count -gt 0) { return $true }
   foreach ($key in @('Path', 'LiteralPath', 'Destination', 'NewName', 'Name')) {
@@ -330,9 +345,20 @@ $cut = $all.IndexOf([char]0)
 // Claude Code runs the PowerShell tool in pwsh when it finds it and in powershell.exe otherwise; read with the same one.
 export function powerShellExe(env: Record<string, string | undefined>): string {
   for (const dir of (env.PATH ?? env.Path ?? '').split(path.delimiter)) {
-    if (dir && fs.existsSync(path.join(dir, 'pwsh.exe'))) return path.join(dir, 'pwsh.exe');
+    if (dir && present(path.join(dir, 'pwsh.exe'))) return path.join(dir, 'pwsh.exe');
   }
   return 'powershell.exe';
+}
+
+// The MSIX package (winget, Microsoft Store) installs pwsh.exe only as an app execution alias in WindowsApps:
+// stat on it fails with EACCES, so existsSync says false, while lstat sees a link and spawning it runs PowerShell 7.
+function present(file: string): boolean {
+  if (fs.existsSync(file)) return true;
+  try {
+    return fs.lstatSync(file).isSymbolicLink();
+  } catch {
+    return false;
+  }
 }
 
 export function realPowerShell(env: Record<string, string | undefined>, timeoutMs = PS_PARSE_TIMEOUT_MS): PowerShellRunner {
