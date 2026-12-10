@@ -180,7 +180,7 @@ test('a nested shell gets no mktemp when the command around it changes what mkte
   }
 });
 
-test('a shell started through cmd or PowerShell gets no mktemp, since those shells change PATH and TMPDIR in any case', async () => {
+test('a shell started through cmd or PowerShell gets no mktemp, since those shells change PATH and TMPDIR in any case', { skip }, async () => {
   for (const command of [
     `powershell -Command "\\$env:Path = 'C:\\\\evil;' + \\$env:Path; bash -c 'T=\\$(mktemp -d) && rm -rf \\$T'"`,
     `cmd //c 'set path=C:\\evil;%path%&& bash -c "T=$(mktemp -d) && rm -rf $T"'`,
@@ -190,6 +190,21 @@ test('a shell started through cmd or PowerShell gets no mktemp, since those shel
   ]) {
     assert.equal((await decide('Bash', command, real))?.decision, 'deny', command);
   }
+});
+
+test('a cmd delete that only has mktemp in a file or folder name still asks', async () => {
+  for (const command of [
+    'cmd //c "rd /s /q C:\\\\workspace\\\\proj\\\\mktemp-cache"',
+    'cmd //c "del C:\\\\workspace\\\\proj\\\\mktemp.log"',
+    'bash -c "cmd //c \'rd /s /q C:\\\\workspace\\\\proj\\\\mktemp-cache\'"',
+  ]) {
+    assert.equal((await decide('Bash', command))?.decision, 'ask', command);
+  }
+});
+
+test('a PowerShell delete that only has mktemp in a file or folder name still asks', { skip }, async () => {
+  assert.equal((await decide('Bash', 'powershell -c "Remove-Item -Recurse C:\\\\workspace\\\\proj\\\\mktemp-cache"', real))?.decision, 'ask');
+  assert.equal((await decide('PowerShell', 'cmd /c "rd /s /q C:\\workspace\\proj\\mktemp-cache"', real))?.decision, 'ask');
 });
 
 test('a bash the PowerShell tool or cmd starts gets no mktemp, since the script around it may change Path or TMPDIR', { skip }, async () => {
