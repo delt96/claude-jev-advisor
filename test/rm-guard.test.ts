@@ -351,3 +351,88 @@ test('a case pattern word is no command, and keywords chained in one command eac
   assert.equal(decision('cd /tmp/a && case $y in cd) echo;; esac && rm -rf src'), 'none');
   assert.equal(decision('cd /tmp/a && case $y in if) echo;; esac && rm -rf src'), 'none');
 });
+
+test('an assignment that may not run keeps the value from before it', () => {
+  assert.equal(decision('T=/c/real; false && T=/tmp/x; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; false &&\nT=/tmp/x; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; test -d x || T=/tmp/x && rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; test -d x && T=/tmp/x && rm -rf "$T"'), 'none');
+  assert.equal(decision('T=$(pwd); false && T=/tmp/x; rm -rf "$T"'), 'deny');
+  assert.equal(decision('T=/tmp/x; true && T=/c/real && false && T=/tmp/y; rm -rf "$T"'), 'ask');
+});
+
+test('an assignment in a && line with no value before keeps its value, as the logs need', () => {
+  assert.equal(decision(`cd /c/workspace/proj && S="${SCRATCH}"; rm -rf "$S/x"`), 'none');
+  assert.equal(decision('false && P=/tmp/; rm -rf "${P}src"'), 'none');
+});
+
+test('an assignment in a block or after || with no value before may leave the variable empty', () => {
+  assert.equal(decision('if false; then P=/tmp/; fi; rm -rf "${P}src"'), 'ask');
+  assert.equal(decision('test -d x || P=/tmp/; rm -rf "${P}src"'), 'ask');
+  assert.equal(decision('f() { T=/tmp/x/; }; f; rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('case $y in a) T=/tmp/a/;; b) T=/tmp/b/;; esac; rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('if [ x ]; then false && P=/tmp/; rm -rf "${P}src"; fi'), 'ask');
+  assert.equal(decision('if [ x ]; then false && P=/tmp/; else P=/tmp/2/; fi; rm -rf "${P}src"'), 'ask');
+});
+
+test('if and else branches each start from the state before them, also over several lines', () => {
+  assert.equal(decision('if [ x ]; then T=/tmp/a; else T=/tmp/b; fi; rm -rf "$T"'), 'none');
+  assert.equal(decision('if [ x ]; then T=/tmp/a; fi; rm -rf "$T/x"'), 'ask');
+  assert.equal(decision('T=/tmp/a\nif [ -n "$x" ]\nthen\n  T=/tmp/b\nfi\nrm -rf "$T"'), 'none');
+  assert.equal(decision('if [ -n "$x" ]\nthen\n  T=/tmp/a\nelif [ y ]\nthen\n  T=/tmp/b\nelse\n  T=/c/real\nfi\nrm -rf "$T"'), 'ask');
+  assert.equal(decision('if [ x ]; then if [ y ]; then T=/tmp/a; else T=/tmp/b; fi; else T=/tmp/c; fi; rm -rf "$T"'), 'none');
+  assert.equal(decision('cd /tmp; PWD=/c/real; if true; then :; fi; rm -rf "$PWD"'), 'ask');
+});
+
+test('a cd may fail, so only commands chained to it by && run in the new folder', () => {
+  const command = 'cd /c/proj; [ -d /tmp/w ] && cd /tmp/w; rm -rf src';
+  assert.equal(decision(command), 'ask');
+  assert.match(reason(command), /C:\\proj\\src/);
+  assert.equal(decision('cd /tmp/w && rm -rf src'), 'none');
+  assert.equal(decision('cd /tmp/w && rm -rf src; rm -rf other'), 'ask');
+  assert.equal(decision('cd /tmp/w; rm -rf src'), 'ask');
+  assert.equal(decision('if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out'), 'ask');
+  assert.equal(decision('if [ x ]; then cd /tmp/a && rm -rf out; else cd /tmp/b && rm -rf out; fi'), 'none');
+  assert.equal(decision('cd /tmp/a && T=/tmp/b; rm -rf "$T"'), 'none');
+  assert.equal(decision('! cd /tmp/w && rm -rf src'), 'ask');
+  assert.equal(decision('cd /tmp/w && for i in 1; do rm -rf src; done'), 'none');
+  assert.equal(decision('cd /tmp/w && if [ x ]; then rm -rf src; fi'), 'none');
+  assert.equal(decision('cd /tmp/a && case $y in cd|if) echo;; esac && rm -rf src'), 'none');
+});
+
+test('a function body runs later, so values it reads from variables are unknown', () => {
+  assert.equal(decision('D=/tmp/a; f() { T="$D"; }; D=/c/real; f; rm -rf "$T"'), 'deny');
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do rm -rf "$T"; for T in /c/real; do :; done; done'), 'deny');
+});
+
+test('case arms reached by ;& or ;;& may also start from the state before the case', () => {
+  assert.equal(decision('T=/c/real; case $y in a) T=/tmp/a;;& b) rm -rf "$T";; esac'), 'ask');
+  assert.equal(decision('T=/c/real; case $y in a) T=/tmp/a;& b) rm -rf "$T";; esac'), 'ask');
+});
+
+test('a value set later in a loop body is possible from the start of the body', () => {
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do rm -rf "$T"; T=/c/real; done'), 'ask');
+  assert.equal(decision('for i in 1 2; do T=/tmp/x; rm -rf "$T"; done'), 'none');
+  assert.equal(decision('for i in 1 2; do rm -rf "$T/x"; T=/tmp/a; done'), 'ask');
+  assert.equal(decision('A=/tmp/a/b/c; for i in 1 2 3 4; do rm -rf "$A"; A="$A/.."; done'), 'deny');
+  assert.equal(decision('cd /tmp/a && for i in 1 2; do rm -rf out; pushd /c/real; done'), 'ask');
+  assert.equal(decision('D=/tmp/a; cd /tmp/s && for i in 1 2 3; do rm -rf out; cd "$D"; D=/c/real; done'), 'deny');
+  assert.equal(decision('for i in 1 2; do T=/c/real; break; T=/tmp/x; done; rm -rf "$T"'), 'ask');
+  assert.equal(decision('for i in 1; do cd /tmp/a; done; rm -rf out'), 'ask');
+  assert.equal(decision('while read d; do cd "$d"; done; rm -rf out'), 'deny');
+});
+
+test('more than eight possible values or paths is a value that cannot be worked out', () => {
+  const nine = ['T=/tmp/0', ...Array.from({ length: 8 }, (_, i) => `if [ x ]; then T=/tmp/${i + 1}; fi`), 'rm -rf "$T"'].join('; ');
+  assert.equal(decision(nine), 'deny');
+  assert.equal(decision('A=/tmp/a; x || A=/tmp/b; x || A=/tmp/c; B=1; x || B=2; x || B=3; rm -rf "$A/$B"'), 'deny');
+  assert.equal(decision('A=/tmp/a; x || A=/tmp/b; B=1; x || B=2; rm -rf "$A/$B"'), 'none');
+});
+
+test('a block after && or || may not run, while a group on its own always runs', () => {
+  assert.equal(decision('T=/c/real; false && if true; then T=/tmp/a; else T=/tmp/b; fi; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; false && { T=/tmp/a; }; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; true || { T=/tmp/a; }; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=$(pwd); { T=/tmp/x; }; rm -rf "$T"'), 'none');
+  assert.equal(decision('function f { T=/tmp/x/; }; rm -rf "${T}src"'), 'ask');
+});

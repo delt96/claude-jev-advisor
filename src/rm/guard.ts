@@ -15,6 +15,8 @@ const SKIP_WORDS = new Set(['then', 'else', 'elif', 'do', 'while', 'until', 'if'
 const KEYWORDS = new Set(['!', 'time', 'then', 'elif', 'else', 'do', 'if', 'while', 'until', 'for', 'select', 'case', '{', 'fi', 'done', 'esac', '}']);
 const OPENERS = new Set(['if', 'while', 'until', 'for', 'select', 'case', '{']);
 const CLOSERS = new Set(['fi', 'done', 'esac', '}']);
+const LOOPS = new Set(['while', 'until', 'for', 'select']);
+const CWD = ' cwd';
 const MAX_CHOICES = 8;
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=/;
 const DECLARERS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
@@ -40,10 +42,24 @@ type Command = { words: WordToken[]; after: string | null; here: boolean };
 type Values = string[] | null;
 type Vars = Map<string, Values>;
 type State = { vars: Vars; cwds: Values };
-type Frame = { kind: 'subshell'; saved: State } | { kind: 'case' };
+// plain: the first command of a list element; and: reached from it through && only; maybe: it may or may not run.
+type Mode = 'plain' | 'and' | 'maybe';
+// had false: the name was unset before the element, and values holds the values it took between changes in it.
+type Before = { had: boolean; values: Values };
+type Element = { before: Map<string, Before>; broken: boolean };
+// start, mode: the state and mode where the block sits in the enclosing element; fn: a function body, which runs later.
+type Opened = { outer: Element; start: State; mode: Mode; fn: boolean };
+type Frame = Opened & (
+  | { kind: 'subshell' }
+  | { kind: 'if'; pre: State | null; ends: State[]; hasElse: boolean }
+  | { kind: 'case'; ends: State[] }
+  | { kind: 'group' }
+  | { kind: 'loop'; entry: State }
+);
 // words: the command left after its leading keywords, none for case patterns, which never run;
-// maybe: an assignment or cd here may or may not stay (pipeline, background list, `!`).
-type Step = Command & { keywords: string[]; header: string | null; negated: boolean; pattern: boolean; opens: boolean; closes: boolean; maybe: boolean };
+// maybe: an assignment or cd here may or may not stay (pipeline, background list, `!`);
+// func: which opener starts a function body, by its index in keywords or 'subshell' for `f() ( … )`.
+type Step = Command & { keywords: string[]; header: string | null; negated: boolean; pattern: boolean; opens: boolean; closes: boolean; maybe: boolean; func: number | 'subshell' | null };
 type BashPath = { path?: string; unknown?: string; unresolvable?: string };
 type Classified = { real: RmTarget[]; unresolvable?: string };
 type Candidate = { path: string; pattern: string | null } | { unknown: true };
@@ -384,18 +400,26 @@ function cdValues(arg: WordToken | undefined, name: string, ctx: Ctx): Values {
 
 const isKeyword = (w: WordToken | undefined, value: string) => w !== undefined && !w.dynamic && w.value === value;
 
-// Reads where each command's leading keywords open or close a block, which words are case patterns, and which
-// commands run in a pipeline or a background list, in one pass that needs no variable values.
+// Reads where each command's leading keywords open or close a block, which words are case patterns, which openers
+// start a function body, and which commands run in a pipeline or a background list, in one pass that needs no values.
 function structure(commands: Command[]): Step[] {
   const steps: Step[] = [];
   const kinds: ('case' | 'subshell')[] = [];
   let inPattern = false;
-  for (const command of commands) {
+  let funcNext = false;
+  let headerClose = false;
+  commands.forEach((command, index) => {
     const { words, after } = command;
+    if (headerClose) {
+      headerClose = false;
+      steps.push({ ...command, words: [], keywords: [], header: null, negated: false, pattern: false, opens: false, closes: false, maybe: false, func: null });
+      return;
+    }
     const keywords: string[] = [];
     let header: string | null = null;
     let negated = false;
     let pattern = false;
+    let func: number | 'subshell' | null = null;
     let k = 0;
     for (;;) {
       if (inPattern) {
@@ -411,10 +435,12 @@ function structure(commands: Command[]): Step[] {
         break;
       }
       const w = words[k];
+      if (isKeyword(w, 'function') && words[k + 1] !== undefined && isKeyword(words[k + 2], '{')) { k += 2; funcNext = true; continue; }
       if (w === undefined || w.dynamic || !KEYWORDS.has(w.value)) break;
       k++;
       if (w.value === '!') { negated = true; continue; }
       keywords.push(w.value);
+      if (funcNext && OPENERS.has(w.value)) { func = keywords.length - 1; funcNext = false; }
       if (w.value === 'case') {
         kinds.push('case');
         k++;
@@ -428,6 +454,20 @@ function structure(commands: Command[]): Step[] {
         break;
       }
     }
+    const rest = pattern ? [] : words.slice(k);
+    const named = (rest.length === 1 && !rest[0].dynamic && !ASSIGNMENT.test(rest[0].value)) || (rest.length === 2 && isKeyword(rest[0], 'function') && !rest[1].dynamic);
+    const next = commands[index + 1];
+    if (named && after === '(' && next?.words.length === 0 && next.after === ')') {
+      funcNext = true;
+      headerClose = true;
+      steps.push({ ...command, words: [], keywords, header, negated, pattern, opens: false, closes: false, maybe: negated, func });
+      return;
+    }
+    if (named && rest.length === 2 && after === ';') {
+      funcNext = true;
+      steps.push({ ...command, words: [], keywords, header, negated, pattern, opens: false, closes: false, maybe: negated, func });
+      return;
+    }
     let opens = false;
     let closes = false;
     if (pattern) {
@@ -435,12 +475,14 @@ function structure(commands: Command[]): Step[] {
     } else if (after === '(') {
       opens = true;
       kinds.push('subshell');
+      if (funcNext && func === null && !rest.length) { func = 'subshell'; funcNext = false; }
     } else if (after === ')' && kinds[kinds.length - 1] === 'subshell') {
       closes = true;
       kinds.pop();
     } else if (after !== null && ARM_ENDS.has(after) && kinds[kinds.length - 1] === 'case') inPattern = true;
-    steps.push({ ...command, words: pattern ? [] : words.slice(k), keywords, header, negated, pattern, opens, closes, maybe: negated });
-  }
+    if (rest.length && func === null) funcNext = false;
+    steps.push({ ...command, words: rest, keywords, header, negated, pattern, opens, closes, maybe: negated, func });
+  });
   markMaybe(steps);
   return steps;
 }
@@ -503,40 +545,181 @@ function setsBuiltName(commands: Command[]): boolean {
   return false;
 }
 
+// The steps from a loop's opener to its `done`: the commands each pass of the loop may run.
+function loopBody(steps: Step[], i: number, j: number): Step[] {
+  const body: Step[] = [];
+  let depth = 0;
+  for (let s = i; s < steps.length; s++) {
+    const keywords = steps[s].keywords;
+    for (let k = s === i ? j : 0; k < keywords.length; k++) {
+      if (LOOPS.has(keywords[k])) depth++;
+      else if (keywords[k] === 'done' && --depth === 0) return body;
+    }
+    body.push(steps[s]);
+  }
+  return body;
+}
+
+const sameValues = (a: Values | undefined, b: Values | undefined) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
 export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skipped }: ReadCtx): ReadResult {
   const out = emptyRead();
   if (!/\b(?:rm|rmdir|xargs)\b/.test(command) && !SHELL_WORDS.test(command)) return out;
   const commands = splitCommands(tokenize(stripHeredocs(command)));
   const vars: Vars = new Map(KNOWN_ENV.filter((n) => env[n]).map((n): [string, Values] => [n, [env[n] as string]]));
-  const ctx: Ctx = { cwds: null, home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
-  const setCwds = (next: Values, maybe: boolean) => {
-    ctx.cwds = maybe ? union(ctx.cwds, next) : next;
-    ctx.vars.set('PWD', ctx.cwds);
+  const ctx: Ctx = { cwds: cwd === null ? null : [cwd], home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
+  ctx.vars.set('PWD', ctx.cwds);
+  const frames: Frame[] = [];
+  let element: Element = { before: new Map(), broken: false };
+  const snapshot = (): State => ({ vars: new Map(ctx.vars), cwds: ctx.cwds });
+  const restore = (state: State) => { ctx.vars = new Map(state.vars); ctx.cwds = state.cwds; };
+  const valueOf = (name: string): Values => (ctx.vars.has(name) ? ctx.vars.get(name)! : ['']);
+  const inFunction = () => frames.some((f) => f.fn);
+  const note = (key: string, had: boolean, values: Values) => {
+    const b = element.before.get(key);
+    if (!b) element.before.set(key, { had, values: had ? values : [] });
+    else if (had) b.values = b.values?.length === 0 ? values : union(b.values, values);
   };
-  const setVar = (name: string, next: Values, maybe: boolean) => {
-    ctx.vars.set(name, maybe ? union(ctx.vars.has(name) ? ctx.vars.get(name)! : [''], next) : next);
+  // A cd may fail and leave the folder as it was; an unset name that a && line set outside any block keeps its new
+  // value, because logged commands such as `cd X && S=<temp>; rm -rf "$S/x"` rely on it.
+  const settle = (broken: boolean) => {
+    const inBlock = frames.some((f) => f.kind !== 'subshell');
+    for (const [key, b] of element.before) {
+      if (key === CWD) ctx.cwds = union(b.values, ctx.cwds);
+      else if (b.had) ctx.vars.set(key, union(b.values, valueOf(key)));
+      else if (inBlock || broken) ctx.vars.set(key, union([''], b.values, valueOf(key)));
+      else ctx.vars.set(key, b.values?.length === 0 ? valueOf(key) : union(b.values, valueOf(key)));
+    }
+    element.before.clear();
   };
+  const setVar = (name: string, next: Values, mode: Mode) => {
+    if (mode === 'maybe') { ctx.vars.set(name, union(valueOf(name), next)); return; }
+    if (mode === 'and') note(name, ctx.vars.has(name), ctx.vars.get(name) ?? null);
+    ctx.vars.set(name, next);
+  };
+  const setCwds = (next: Values, mode: Mode) => {
+    if (mode === 'maybe') {
+      ctx.cwds = union(ctx.cwds, next);
+      ctx.vars.set('PWD', union(valueOf('PWD'), next));
+      return;
+    }
+    note(CWD, true, ctx.cwds);
+    note('PWD', ctx.vars.has('PWD'), ctx.vars.get('PWD') ?? null);
+    ctx.cwds = next;
+    ctx.vars.set('PWD', next);
+  };
+  const assignment = (w: WordToken): Values => (w.dynamic && inFunction() ? null : assignValues(w, ctx.vars, home));
   const single = (values: Values) => (values?.length === 1 ? values[0] : null);
   const deny = (why: string): ReadResult => ({ ...out, deny: denyReason('bash', why) });
-  setCwds(cwd === null ? null : [cwd], false);
-  const frames: Frame[] = [];
-  let piped = false;
-  for (const step of structure(commands)) {
-    const { words, after, here, maybe } = step;
-    for (const kw of step.keywords) {
-      if (kw === 'case') frames.push({ kind: 'case' });
-      else if (kw === 'esac' && frames[frames.length - 1]?.kind === 'case') frames.pop();
+  const open = (frame: Frame) => {
+    frames.push(frame);
+    element = { before: new Map(), broken: false };
+  };
+  const opened = (mode: Mode, fn: boolean): Opened => ({ outer: element, start: snapshot(), mode, fn });
+  // Every value a pass may start with: the one before the loop, or one a pass set. A value that reads a name the body
+  // changes differs from pass to pass, so it cannot be counted.
+  const loopEntry = (body: Step[]): State => {
+    const changed = new Set<string>();
+    const found: [string, WordToken][] = [];
+    const cds: { arg: WordToken | undefined; name: string }[] = [];
+    for (const step of body) {
+      if (step.header !== null) changed.add(step.header);
+      if (step.pattern) continue;
+      const rest = stripPrefixes(step.words);
+      const assigned = !rest.length ? step.words : DECLARERS.has(commandName(rest[0]) ?? '') ? rest.slice(1) : [];
+      for (const w of assigned) if (ASSIGNMENT.test(w.value)) found.push([ASSIGNMENT.exec(w.value)![1], w]);
+      const name = rest.length ? commandName(rest[0]) : null;
+      if (name === 'cd' || name === 'pushd' || name === 'popd') cds.push({ arg: rest[1], name });
     }
+    for (const [name] of found) changed.add(name);
+    if (cds.length) changed.add('PWD');
+    const reads = (w: WordToken) => w.dynamic && [...w.value.matchAll(REFERENCE)].some((m) => changed.has(m[2] ?? m[4]));
+    const collected = new Map<string, Values[]>();
+    const add = (name: string, values: Values) => collected.set(name, [...(collected.get(name) ?? []), values]);
+    for (const step of body) if (step.header !== null) add(step.header, null);
+    for (const [name, w] of found) add(name, reads(w) ? null : assignment(w));
+    const folders: Values[] = cds.map(({ arg, name }) => {
+      if (name === 'popd' || (name === 'pushd' && !arg)) return null;
+      if (!arg) return [home];
+      if (reads(arg) || (arg.dynamic && inFunction())) return null;
+      const values = expandAll(arg, ctx.vars, ctx.ifs);
+      if (values === null || values.includes('-')) return null;
+      const paths = values.map((value) => toWindowsPath({ ...arg, value }, null, home, tmpdirs[0]).path);
+      return paths.every((p) => p !== undefined) ? union(paths as string[]) : null;
+    });
+    for (const f of folders) add('PWD', f);
+    const entry = snapshot();
+    for (const [name, values] of collected) entry.vars.set(name, union(ctx.vars.has(name) ? ctx.vars.get(name)! : [''], ...values));
+    if (cds.length) entry.cwds = union(ctx.cwds, ...folders);
+    return entry;
+  };
+  const close = (frame: Frame) => {
+    settle(false);
+    frames.pop();
+    const now = snapshot();
+    if (frame.kind === 'subshell') restore(frame.start);
+    else if (frame.kind === 'if') restore(merge([...frame.ends, now, ...(frame.hasElse ? [] : [frame.pre ?? now])]));
+    else if (frame.kind === 'case') restore(merge([...frame.ends, now, frame.start]));
+    // A group always runs where it stands; one that is a function body may never run. A group after && or || is
+    // handled below as the operand it is.
+    else if (frame.kind === 'group') restore(frame.fn ? merge([frame.start, now]) : now);
+    else restore(merge([frame.entry, now]));
+    element = frame.outer;
+    if (frame.kind === 'subshell') return;
+    if (frame.mode === 'maybe') restore(merge([frame.start, snapshot()]));
+    else if (frame.mode === 'and') {
+      for (const name of new Set([...frame.start.vars.keys(), ...ctx.vars.keys()])) {
+        if (frame.start.vars.has(name) !== ctx.vars.has(name) || !sameValues(frame.start.vars.get(name), ctx.vars.get(name))) note(name, frame.start.vars.has(name), frame.start.vars.get(name) ?? null);
+      }
+      if (!sameValues(frame.start.cwds, ctx.cwds)) note(CWD, true, frame.start.cwds);
+    }
+  };
+  const steps = structure(commands);
+  let next: Mode = 'plain';
+  let piped = false;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i];
+    const { words, after, here } = step;
+    const fresh = (): Mode => (step.maybe ? 'maybe' : 'plain');
+    let mode: Mode = step.maybe ? 'maybe' : next;
+    step.keywords.forEach((kw, j) => {
+      const top = frames[frames.length - 1];
+      const fn = step.func === j;
+      if (kw === 'if') open({ ...opened(mode, fn), kind: 'if', pre: null, ends: [], hasElse: false });
+      else if (kw === 'case') open({ ...opened(mode, fn), kind: 'case', ends: [] });
+      else if (kw === '{') open({ ...opened(mode, fn), kind: 'group' });
+      else if (LOOPS.has(kw)) {
+        const frame = opened(mode, fn);
+        const entry = loopEntry(loopBody(steps, i, j));
+        open({ ...frame, kind: 'loop', entry });
+        restore(entry);
+      } else if (kw === 'then' || kw === 'elif' || kw === 'else' || kw === 'do') {
+        settle(false);
+        if (top?.kind === 'if' && kw === 'then') top.pre = top.pre === null ? snapshot() : merge([top.pre, snapshot()]);
+        else if (top?.kind === 'if' && kw !== 'do') {
+          top.ends.push(snapshot());
+          restore(top.pre ?? snapshot());
+          if (kw === 'else') top.hasElse = true;
+        }
+      } else if (CLOSERS.has(kw)) {
+        const kind = kw === 'fi' ? 'if' : kw === 'esac' ? 'case' : kw === '}' ? 'group' : 'loop';
+        if (top?.kind !== kind) return;
+        close(top);
+        mode = step.maybe ? 'maybe' : top.mode;
+        return;
+      } else return;
+      mode = fresh();
+    });
     if (step.header !== null) ctx.vars.set(step.header, null);
     const rest = stripPrefixes(words);
     if (!rest.length) {
-      for (const w of words) if (ASSIGNMENT.test(w.value)) setVar(ASSIGNMENT.exec(w.value)![1], assignValues(w, ctx.vars, home), maybe);
+      for (const w of words) if (ASSIGNMENT.test(w.value)) setVar(ASSIGNMENT.exec(w.value)![1], assignment(w), mode);
     } else {
       const name = commandName(rest[0]);
       if (name !== null && DECLARERS.has(name)) {
-        for (const w of rest.slice(1)) if (ASSIGNMENT.test(w.value)) setVar(ASSIGNMENT.exec(w.value)![1], assignValues(w, ctx.vars, home), maybe);
+        for (const w of rest.slice(1)) if (ASSIGNMENT.test(w.value)) setVar(ASSIGNMENT.exec(w.value)![1], assignment(w), mode);
       } else if (name === 'cd' || name === 'pushd' || name === 'popd') {
-        setCwds(cdValues(rest[1], name, ctx), maybe);
+        setCwds(rest[1]?.dynamic && inFunction() ? null : cdValues(rest[1], name, ctx), mode);
       } else if (name === 'xargs') {
         if (rest.slice(1).some((t) => { const n = commandName(t); return n === 'rm' || n === 'rmdir'; })) return deny('xargs feeding rm');
         if (rest.slice(1).some((t) => SHELLS.has(commandName(t) ?? '')) && DELETE_WORDS.test(rest.slice(1).map((t) => plain(t.value)).join(' '))) return deny('xargs feeding a shell that deletes');
@@ -555,15 +738,19 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
       }
     }
     piped = !step.pattern && (after === '|' || after === '|&' || (piped && !words.length && after === '('));
-    if (step.opens) frames.push({ kind: 'subshell', saved: { vars: new Map(ctx.vars), cwds: ctx.cwds } });
-    else if (step.closes) {
-      const top = frames[frames.length - 1];
-      if (top?.kind === 'subshell') {
-        frames.pop();
-        ctx.vars = top.saved.vars;
-        ctx.cwds = top.saved.cwds;
-      }
+    if (step.pattern || after === null) { next = 'plain'; continue; }
+    if (after === '&&') { next = element.broken ? 'maybe' : 'and'; continue; }
+    if (after === '||') { settle(true); element.broken = true; next = 'maybe'; continue; }
+    settle(false);
+    element.broken = false;
+    next = 'plain';
+    const top = frames[frames.length - 1];
+    if (ARM_ENDS.has(after) && top?.kind === 'case') {
+      top.ends.push(snapshot());
+      restore(after === ';;' ? top.start : merge([top.start, snapshot()]));
     }
+    if (step.opens) open({ ...opened(mode, step.func === 'subshell'), kind: 'subshell' });
+    else if (step.closes && top?.kind === 'subshell') close(top);
   }
   return out;
 }
