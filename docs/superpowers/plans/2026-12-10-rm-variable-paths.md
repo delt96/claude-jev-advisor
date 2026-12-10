@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 실제 파일을 지우는 명령이 묻지 않고 통과하면 실패다. 값을 확실히 알 때만 경로를 풀고, 애매하면 모르는 값(막음)이나 물음으로 남긴다.
-- 지금 통과하거나 묻는 명령이 막음으로 바뀌면 안 된다. 예외는 spec이 정한 두 가지뿐이다: 값 조합이 8개를 넘을 때, 그리고 `mktemp`·`Join-Path`를 인정하지 않는 꼴(원래도 막음).
+- 지금 통과하거나 묻는 명령이 막음으로 바뀌면 안 된다. 예외: 값 조합이 8개를 넘을 때, `mktemp`·`Join-Path`를 인정하지 않는 꼴(원래도 막음), 그리고 반복문 몸통에서 바뀌는 변수로 다시 대입하거나 `cd`하는 꼴(`A="$A/.."`, 반복마다 값이 달라져 셀 수 없다. 계획 검토 Codex F5·제미나이 G7, 내 판단). 통과가 물음으로 바뀌는 것은 허용한다(`cd`·`mktemp`가 실패할 수 있는 꼴, 사용자 결정 2026-12-10).
 - 훅 시간 예산은 그대로: 15초 제한, 읽기 9초(`READ_BUDGET_MS`), 사실 수집 5초(`FACTS_BUDGET_MS`), Jev 12초(`JEV_PATH_BUDGET_MS`).
 - 값 조합 상한 `MAX_CHOICES = 8`(변수 값 × 폴더 후보, 합집합 크기 모두).
 - 자리 표시 이름은 정확히 `<mktemp>`(`MKTEMP_NAME`).
@@ -27,8 +27,9 @@
 
 1. **`T=$(mktemp -d)` 뒤 `..`로 임시 폴더를 벗어나는 경로**(`"$T/../../x"`): 자리 표시가 정규화로 사라진 뒤 실제 폴더를 가리키면 물어야 한다. → Task 4 시험
 2. **여러 줄 `if`(`then`·`else`·`fi`가 각자 줄)와 if/else 양쪽 대입**: 줄바꿈으로 나뉜 키워드를 블록으로 읽어, 양쪽이 모두 임시면 통과, 한쪽이라도 실제면 물음. → Task 3 시험
-3. **함수 정의 몸통의 대입**(`f() { T=/tmp/x; }; f; rm -rf "$T"`): 몸통이 실행됐는지 모르므로 빈 값 쪽(현재 폴더)까지 판정해 물어야 한다. → Task 3 시험
-4. **로그의 흔한 꼴이 그대로인지**: `cd /tmp/w && rm -rf src`(통과), `cd X && S="<임시>"; rm -rf "$S/x"`(통과 16건). → Task 3 시험, Task 8 재생
+3. **함수 정의 몸통의 대입**(`f() { T=/tmp/x/; }; f; rm -rf "${T}src"`): 몸통이 실행됐는지 모르므로 빈 값 쪽(`./src`)까지 판정해 물어야 한다. → Task 3 시험
+4. **로그의 흔한 꼴이 그대로인지**: `cd /tmp/w && rm -rf src`(통과), `cd X && S="<임시>"; rm -rf "$S/x"`(통과 16건), `d=$(mktemp -d); …; rm -rf "$d"`(통과). → Task 3·4 시험, Task 8 재생
+6. **실패할 수 있는 `cd`·`mktemp`**: `cd X; rm -rf rel`은 원래 폴더도 판정하고(사용자 결정 2026-12-10), `mktemp`가 실패하면 변수가 빈 문자열이 된다(`"${T}src"` → `./src`). `&&`로 이어진 명령만 새 값 하나로 읽는다. → Task 3·4 시험
 5. **서브에이전트 id에 경로 문자**(`agent_id: "../x"`): 다른 기록을 읽지 않고 주 기록만으로 판정해야 한다. → Task 7 시험
 
 ---
@@ -36,11 +37,11 @@
 ### Task 1: 임시 폴더 끝 구분자 빈틈 (`isInside`)
 
 **Files:**
-- Modify: `src/rm/targets.ts:25-29`
+- Modify: `src/rm/targets.ts:25-46` (`isInside`, `judgePath`)
 - Test: `test/rm-guard.test.ts`, `test/rm-powershell.test.ts`
 
 **Interfaces:**
-- Produces: `isInside(child, parent)`의 동작만 바뀐다(시그니처 그대로).
+- Produces: `isInside(child, parent)`와 `judgePath`의 동작만 바뀐다(시그니처 그대로).
 
 - [ ] **Step 1: 실패하는 시험 쓰기**
 
@@ -50,9 +51,12 @@
 test('the temp folder itself with a trailing separator asks, a path inside it does not', () => {
   assert.equal(isInside('C:\\T\\', 'C:\\T'), false);
   assert.equal(isInside('C:\\T\\a\\', 'C:\\T'), true);
+  assert.equal(isInside('C:\\', 'C:\\'), false);
+  assert.equal(isInside('C:\\a', 'C:\\'), true);
   assert.equal(decision('rm -rf "$TEMP/"'), 'ask');
   assert.equal(decision('rm -rf "$TEMP\\\\"'), 'ask');
   assert.equal(decision('rm -rf "$TEMP/x/"'), 'none');
+  assert.equal(decision('rm -f "$TEMP//"probe.*'), 'none');
 });
 ```
 
@@ -71,7 +75,7 @@ Expected: FAIL (`isInside('C:\\T\\', 'C:\\T')`가 `true`, `decision`이 `'none'`
 
 - [ ] **Step 3: `isInside`에서 `child` 끝의 `\`를 떼고 비교한다**
 
-드라이브 루트(`C:\`)는 떼지 않는다.
+`parent`와 똑같이 끝의 `\`를 모두 뗀다(드라이브 루트도: `isInside('C:\\', 'C:\\')`는 `'c:'`가 `'c:\\'`로 시작하지 않아 거짓, `isInside('C:\\a', 'C:\\')`는 참). `judgePath`의 좁은 패턴 예외(`p`가 임시 폴더 자체와 같음)도 `p`의 끝 `\`를 뗀 값으로 비교해, `rm -f "$TEMP//"probe.*`가 지금처럼 통과하게 한다.
 
 - [ ] **Step 4: 통과 확인**
 
@@ -102,10 +106,10 @@ git commit -m "fix(rm): read the temp folder with a trailing separator as the te
   - `type State = { vars: Vars; cwds: Values }`
   - `const MAX_CHOICES = 8`
   - `union(...all: Values[]): Values` — 하나라도 `null`이면 `null`, 중복 제거, 8개 넘으면 `null`
-  - `merge(states: State[]): State` — 이름마다 `union`. 어떤 상태에 없는 이름은 그 상태에서 `['']`(빈 문자열)로 본다. `cwds`도 `union`. 합친 뒤 `PWD`는 `cwds`로 다시 넣는다.
+  - `merge(states: State[]): State` — 이름마다 `union`. 어떤 상태에 없는 이름은 그 상태에서 `['']`(빈 문자열)로 본다. `cwds`도 `union`. `PWD`는 다른 변수와 똑같이 합친다(`cwds`로 덮어쓰지 않는다: `PWD=/c/real`처럼 손으로 넣은 값이 남아야 한다).
   - `expandAll(word: Expandable, vars: Vars, ifs: boolean | null): Values` — 지금 `expand`를 대신한다. 같은 변수 이름은 한 단어 안에서 같은 값을 쓴다(이름별 곱). 값마다 지금의 따옴표 밖 검사(`ifs`, 공백·와일드카드)를 적용하고 하나라도 걸리면 `null`. 조합이 8개를 넘으면 `null`.
   - `assignValues(word: Word, vars: Vars, home: string): Values` — 지금 `assign`이 넣던 값을 돌려준다(`~` 풀기 포함). Task 4가 여기에 `mktemp`를 더한다.
-  - `Ctx`의 `cwd: string | null`을 `cwds: Values`로 바꾼다. `PWD` 변수는 늘 `cwds`와 같다.
+  - `Ctx`의 `cwd: string | null`을 `cwds: Values`로 바꾼다. 처음에는 `PWD`가 `cwds`와 같고, `cd`·`pushd`·`popd`가 `cwds`를 바꿀 때 `PWD`도 같은 값으로 바꾼다. 그 밖에는 `PWD`도 보통 변수다(대입·합치기 모두).
   - `classify(target: WordToken, ctx: Ctx): { real: RmTarget[]; unresolvable?: string }` — 값마다, 상대 경로면 폴더 후보마다 `locate`한다. 값 수 × (상대 경로일 때) 폴더 수가 8을 넘으면 `unresolvable`. 하나라도 `unresolvable`이면 그것을 돌려준다. `real`은 `path`가 같은 것을 한 번만(경로 없는 것은 `shown`으로) 넣는다. 임시·없는 경로 후보는 `judgePath`가 지금처럼 `skipped`에 남긴다. `$$`·`$PPID` 추측 경로(지금 `DIGITS` 처리)는 `expandAll`로 같은 방식을 유지한다.
   - 셸 호출(`out.shells`)의 인자는 값이 정확히 하나일 때만 그 값, 아니면 `null`. `cwd`는 `cwds`가 정확히 하나일 때만 그 값, 아니면 `null`.
   - `cd`·`pushd`: 인자의 값마다 × 현재 폴더 후보마다 `toWindowsPath`, 하나라도 경로가 안 나오면 `null`. 인자 없으면 `[home]`, `-`·`popd`는 `null`(지금과 같음).
@@ -128,13 +132,21 @@ test('an assignment in a pipeline or in the background may or may not stay', () 
   assert.equal(decision('T=/c/real; echo | T=/tmp/x; rm -rf "$T"'), 'ask');
   assert.equal(decision('T=/c/real; echo | export T=/tmp/x; rm -rf "$T"'), 'ask');
   assert.equal(decision('T=/c/real; T=/tmp/x & rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; T=/tmp/x && echo hi & rm -rf "$T"'), 'ask');
+  assert.equal(decision('cd /c/real; cd /tmp/x && echo hi & rm -rf src'), 'ask');
+});
+
+test('a case pattern word is no command, and keywords chained in one command each open or close their block', () => {
+  assert.equal(decision('cd /c/x; case $y in cd) echo;; esac; rm -rf src'), 'ask');
+  assert.equal(decision('cd /tmp/a && case $y in cd) echo;; esac && rm -rf src'), 'none');
+  assert.equal(decision('cd /tmp/a && case $y in if) echo;; esac && rm -rf src'), 'none');
 });
 ```
 
 - [ ] **Step 2: 실패 확인**
 
 Run: `node --import tsx --import ./test/isolate-home.ts --test --test-name-pattern "case pattern|inside a subshell does not leak|pipeline or in the background" test/rm-guard.test.ts`
-Expected: FAIL (`case` 시험은 `'none'`, 서브셸 둘째와 파이프라인 시험은 `'none'`)
+Expected: FAIL (`case` 시험은 `'none'`, 서브셸 둘째와 파이프라인 시험은 `'none'`). 패턴 단어 시험의 둘째·셋째 줄은 지금도 PASS일 수 있다(되돌림 확인용).
 
 - [ ] **Step 3: 값 목록 표현으로 바꾸기**
 
@@ -144,10 +156,13 @@ Expected: FAIL (`case` 시험은 `'none'`, 서브셸 둘째와 파이프라인 �
 
 `readBash` 루프의 cwd용 `stack`을 프레임 스택으로 바꾼다: `type Frame = { kind: 'subshell'; saved: State } | { kind: 'case' }` (Task 3이 넓힌다).
 
-- `tokenize`가 `;;`를 `;`로 바꾸지 않고 `;;`로 낸다(`;&`, `;;&`도 각각 그대로). `SEPARATORS`에 셋을 더한다.
-- 명령의 첫 단어가(앞 단어를 떼기 전에) `case`이면 `{ kind: 'case' }`를 쌓고, `esac`이면 맨 위 `case`를 내린다.
-- `after === '('`이면 `{ kind: 'subshell', saved: 지금 State 복사 }`를 쌓는다. `after === ')'`이면 맨 위가 `subshell`일 때만 내리고 `vars`·`cwds`를 되돌린다. 맨 위가 `case`면 패턴 끝이라 아무것도 안 한다.
-- 파이프라인(`|`·`|&` 앞뒤) 또는 `&`로 끝나는 명령의 대입(대입만 있는 명령과 `DECLARERS` 인자)과 `cd`는 "이전 값 또는 새 값"이다: 이전에 값이 있었으면 `union(이전, 새)`, 없었으면 `union([''], 새)`. 같은 규칙을 Task 3의 "maybe" 모드가 쓴다. (spec은 "남지 않는다"라고 했지만 `shopt -s lastpipe`면 마지막 원소가 남으므로 둘 다 판정하는 쪽을 고른다. 내 판단.)
+- `tokenize`가 `;;`를 `;`로 바꾸지 않고 `;;`로 낸다(`;&`, `;;&`도 각각 그대로). `SEPARATORS`에 셋을 더한다. 연산자는 긴 것부터 맞춘다: `[';;&', '&&', '||', '|&', ';;', ';&', ';', '|', '&', '(', ')']`.
+- `&&`·`||`·`|`·`|&` 바로 뒤의 줄바꿈(사이에 공백·주석만 있음)은 구분자가 아니다. bash는 다음 줄을 같은 목록으로 잇는다(`false &&⏎T=/tmp/x`).
+- 명령 앞 키워드는 하나만 보지 않고 앞에서부터 차례로 모두 본다: `!` `time` `then` `elif` `else` `do` `if` `while` `until` `for` `select` `case` `{` `fi` `done` `esac` `}`. 한 명령 안에 이어진 키워드(`then if [ y ]`, `do case $x in`, `else {`)도 각각 블록을 열고 닫는다. 키워드를 뗀 나머지가 실제 명령이다. 이 Task에서는 `case`·`esac`만 프레임을 쌓고 내리며, 나머지는 Task 3이 쓴다.
+- `case`이면 `{ kind: 'case' }`를 쌓고(`case WORD in`까지가 키워드 몫), `esac`이면 맨 위 `case`를 내린다.
+- 맨 위가 `case`이고 "패턴 자리"(그 `case … in` 바로 뒤, 또는 `;;`·`;&`·`;;&` 바로 뒤)에서 `)`로 끝나는 명령은 패턴이다: 실행하지 않는다(`cd)`·`if)`가 폴더를 바꾸거나 블록을 열면 안 된다). 패턴 앞의 `(`(`case x in (a) …`)도 서브셸이 아니다.
+- `after === '('`이면(패턴 자리가 아닐 때) `{ kind: 'subshell', saved: 지금 State 복사 }`를 쌓는다. `after === ')'`이면 맨 위가 `subshell`일 때만 내리고 `vars`·`cwds`를 되돌린다. 맨 위가 `case`면 패턴 끝이라 아무것도 안 한다.
+- 파이프라인(`|`·`|&` 앞뒤)의 명령, 그리고 `&`로 끝나는 `&&`·`||` 목록 전체(bash는 `a && b & c`에서 `a && b`를 통째로 백그라운드로 돌린다. 목록이 `&`로 끝나는지 앞으로 훑어 정한다)의 대입(대입만 있는 명령과 `DECLARERS` 인자)과 `cd`는 "이전 값 또는 새 값"이다: 이전에 값이 있었으면 `union(이전, 새)`, 없었으면 `union([''], 새)`. 같은 규칙을 Task 3의 "maybe" 모드가 쓴다. (spec은 "남지 않는다"라고 했지만 `shopt -s lastpipe`면 마지막 원소가 남으므로 둘 다 판정하는 쪽을 고른다. 실제 값이 섞여 물음이 될 뿐 통과가 되지 않는다. 내 판단, 계획 검토 Codex F2에서 유지.)
 
 - [ ] **Step 5: 통과 확인**
 
@@ -175,26 +190,33 @@ git commit -m "fix(rm): keep subshell assignments inside, tell case patterns fro
 
 **읽는 규칙(구현자가 그대로 옮길 것):**
 
-명령마다 "모드"를 정한다. 목록 원소는 `;`·줄바꿈·`;;`·`&`·`|`·`|&`·`(`·`)`로 나뉜다.
+명령마다 "모드"를 정한다. 목록 원소는 `;`·줄바꿈(Task 2의 이어지는 줄바꿈은 빼고)·`;;`·`;&`·`;;&`·`&`·`|`·`|&`·`(`·`)`로 나뉜다. "블록 안"은 `if`·`case`·`group`·`loop` 프레임이 하나라도 쌓여 있다는 뜻이다(서브셸 프레임은 세지 않는다).
 
 | 모드 | 언제 | 대입·`cd`를 어떻게 넣나 |
 |---|---|---|
-| plain | 목록 원소의 첫 명령 | 새 값으로 바꾼다 |
-| and | 원소의 처음부터 이 명령까지 `&&`로만 이어짐 | 새 값으로 바꾸되, 이 원소에서 처음 바꾸는 이름이면 바꾸기 전 값(`vars.has`가 거짓이면 "없었음")을 `before`에 적어 둔다 |
-| maybe | 원소 안에 `||`가 이미 있었음, 또는 파이프라인·백그라운드(Task 2) | 값이 있었으면 `union(이전, 새)`, 없었으면 `union([''], 새)` |
+| plain | 목록 원소의 첫 명령 | 대입은 새 값으로 바꾼다. `cd`·`pushd`는 실패할 수 있으므로 새 값으로 바꾸되 바꾸기 전 `cwds`(와 `PWD`)를 `before`에 적어 둔다 |
+| and | 원소의 처음부터 이 명령까지 `&&`로만 이어짐 | 새 값으로 바꾸되, 바꾸기 전 값을 `before`에 더한다: 이 원소에서 처음 바꾸는 이름이면 `{ had: vars.has(name), values: 바꾸기 전 값 }`, 이미 있으면 `values = union(values, 바꾸기 전 값)`(`true && T=/c/real && false && T=/tmp/y`에서 `/c/real`이 남도록) |
+| maybe | 원소 안에 `||`가 이미 있었음, 또는 파이프라인·백그라운드 목록(Task 2) | 값이 있었으면 `union(이전, 새)`, 없었으면 `union([''], 새)` |
 
-`before` 정리: 원소가 끝나면 `before`의 이름마다 값이 있었으면 `union(before 값, 지금 값)`, 없었으면 지금 값 그대로(로그 16건 때문의 예외, README 한계로 적음). `||`로 and 줄이 끊기면 없었던 이름도 `union([''], 지금 값)`이다. 현재 폴더는 늘 "있었음"이다.
+`before` 정리: 원소가 끝나면(`;`·줄바꿈·`&`·`;;` 등, 또는 `||`로 and 줄이 끊길 때) `before`의 이름마다:
+- `had`가 참이면 `union(values, 지금 값)`.
+- `had`가 거짓이면: 블록 밖이고 `||`로 끊기지 않았으면 지금 값 그대로(로그 16건 때문의 예외, README 한계로 적음). 블록 안이거나 `||`로 끊겼으면 `union([''], 지금 값)`.
+- 현재 폴더(`cwds`)는 늘 `had`가 참이다. 그래서 `cd /tmp/w && rm -rf src`의 `rm`은 `/tmp/w`만 보지만, 원소가 끝난 뒤의 `rm -rf other`는 원래 폴더와 `/tmp/w` 둘 다 본다(`cd`가 실패하면 원래 폴더에서 돈다).
 
-블록 프레임(명령 앞 키워드로 연다. `!`·`time`은 건너뛴다):
+블록 프레임(Task 2의 키워드 걷기로 연다):
 
 | 열기 | 프레임 | 안에서 | 닫기 |
 |---|---|---|---|
 | `if` | `{ kind: 'if', pre: null, ends: [], hasElse: false }` | `then`: `pre = pre ?? 지금 상태`, 이미 있으면 `merge([pre, 지금])`. `elif`·`else`: `ends`에 지금 상태를 넣고 지금 = `pre` 복사(`else`는 `hasElse = true`) | `fi`: `ends`에 지금, `hasElse`가 아니면 `pre`도 넣고 지금 = `merge(ends)` |
-| `case` | `{ kind: 'case', pre: 지금, ends: [] }` | `;;`: `ends`에 지금, 지금 = `pre` 복사. `;&`·`;;&`: `ends`에 지금만 넣는다 | `esac`: `ends`에 지금과 `pre`를 넣고 지금 = `merge(ends)` |
+| `case` | `{ kind: 'case', pre: 지금, ends: [] }` | `;;`: `ends`에 지금, 지금 = `pre` 복사. `;&`·`;;&`: `ends`에 지금을 넣고 지금 = `merge([pre, 지금])`(다음 갈래는 앞 갈래에서 넘어오거나 패턴이 바로 맞아 들어올 수 있다) | `esac`: `ends`에 지금과 `pre`를 넣고 지금 = `merge(ends)` |
 | `{` | `{ kind: 'group', pre: 지금, ends: [] }` | — | `}`: 지금 = `merge([pre, 지금])` |
-| `while`·`until`·`for`·`select` | `{ kind: 'loop', pre, ends: [] }` | 아래 미리 훑기 | `done`: 지금 = `merge([pre, 지금])` |
+| `while`·`until`·`for`·`select` | `{ kind: 'loop', entry, ends: [] }` | 아래 미리 훑기 | `done`: 지금 = `merge([entry, 지금])` (`entry`가 몸통의 모든 값을 담으므로 `break`로 중간에 나간 상태도 덮는다) |
 
-반복문 미리 훑기: 여는 명령부터 짝 `done`(중첩된 반복문을 센다)까지의 명령에서 대입(대입만 있는 명령, `DECLARERS` 인자)과 `cd`를 모은다. 대입 값은 들어가기 전 `vars`로 `assignValues`한다. 그 값이 몸통에서 대입되는 다른 변수를 쓰면 `null`이다. `cd`는 절대 경로만 후보로 더하고, 상대 경로·모르는 값이면 `cwds = null`이다. 몸통에서 바뀌는 이름마다 `pre`와 모은 값의 합집합으로 지금 상태를 만들고 몸통을 처음부터 읽는다. `for`·`select`의 변수는 지금처럼 `null`이다.
+반복문 미리 훑기: 여는 명령부터 짝 `done`(중첩된 반복문을 센다)까지의 명령에서 대입(대입만 있는 명령, `DECLARERS` 인자)과 `cd`·`pushd`·`popd`를 모은다.
+- 대입 값은 들어가기 전 `vars`로 `assignValues`한다. 그 값이 몸통에서 바뀌는 변수(자기 자신 포함, 몸통에 `cd`·`pushd`·`popd`가 있으면 `PWD`도)를 쓰면 `null`이다(`A="$A/.."`가 반복마다 올라간다).
+- `cd`·`pushd`는 인자가 절대 경로이고 몸통에서 바뀌는 변수를 쓰지 않을 때만 그 경로를 후보로 더한다. 인자 없는 `cd`는 `[home]`. 상대 경로, 모르는 값, `cd -`, `popd`, 몸통에서 바뀌는 변수를 쓰는 인자면 `cwds = null`이다.
+- `entry`: 몸통에서 바뀌는 이름마다 `union(pre 값, 모은 값들)`로 만든다. `pre`에 없던 이름은 `pre` 값을 `['']`로 본다(첫 반복에서는 아직 비어 있다). 몸통을 `entry` 상태로 처음부터 읽는다.
+- `for`·`select`의 변수는 지금처럼 `null`이다.
 
 맞지 않는 닫기(맨 위가 다른 종류)는 무시한다. 서브셸 프레임은 Task 2 그대로다.
 
@@ -203,9 +225,11 @@ git commit -m "fix(rm): keep subshell assignments inside, tell case patterns fro
 ```ts
 test('an assignment that may not run keeps the value from before it', () => {
   assert.equal(decision('T=/c/real; false && T=/tmp/x; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; false &&\nT=/tmp/x; rm -rf "$T"'), 'ask');
   assert.equal(decision('T=/c/real; test -d x || T=/tmp/x && rm -rf "$T"'), 'ask');
   assert.equal(decision('T=/c/real; test -d x && T=/tmp/x && rm -rf "$T"'), 'none');
   assert.equal(decision('T=$(pwd); false && T=/tmp/x; rm -rf "$T"'), 'deny');
+  assert.equal(decision('T=/tmp/x; true && T=/c/real && false && T=/tmp/y; rm -rf "$T"'), 'ask');
 });
 
 test('an assignment in a && line with no value before keeps its value, as the logs need', () => {
@@ -216,28 +240,46 @@ test('an assignment in a && line with no value before keeps its value, as the lo
 test('an assignment in a block or after || with no value before may leave the variable empty', () => {
   assert.equal(decision('if false; then P=/tmp/; fi; rm -rf "${P}src"'), 'ask');
   assert.equal(decision('test -d x || P=/tmp/; rm -rf "${P}src"'), 'ask');
-  assert.equal(decision('f() { T=/tmp/x; }; f; rm -rf "$T"'), 'ask');
-  assert.equal(decision('case $y in a) T=/tmp/a;; b) T=/tmp/b;; esac; rm -rf "$T"'), 'ask');
+  assert.equal(decision('f() { T=/tmp/x/; }; f; rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('case $y in a) T=/tmp/a/;; b) T=/tmp/b/;; esac; rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('if [ x ]; then false && P=/tmp/; rm -rf "${P}src"; fi'), 'ask');
+  assert.equal(decision('if [ x ]; then false && P=/tmp/; else P=/tmp/2/; fi; rm -rf "${P}src"'), 'ask');
 });
 
 test('if and else branches each start from the state before them, also over several lines', () => {
-  assert.equal(decision('if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out'), 'none');
-  assert.equal(decision('if [ x ]; then cd /tmp/a; fi; rm -rf out'), 'ask');
+  assert.equal(decision('if [ x ]; then T=/tmp/a; else T=/tmp/b; fi; rm -rf "$T"'), 'none');
+  assert.equal(decision('if [ x ]; then T=/tmp/a; fi; rm -rf "$T/x"'), 'ask');
   assert.equal(decision('T=/tmp/a\nif [ -n "$x" ]\nthen\n  T=/tmp/b\nfi\nrm -rf "$T"'), 'none');
   assert.equal(decision('if [ -n "$x" ]\nthen\n  T=/tmp/a\nelif [ y ]\nthen\n  T=/tmp/b\nelse\n  T=/c/real\nfi\nrm -rf "$T"'), 'ask');
+  assert.equal(decision('if [ x ]; then if [ y ]; then T=/tmp/a; else T=/tmp/b; fi; else T=/tmp/c; fi; rm -rf "$T"'), 'none');
+  assert.equal(decision('cd /tmp; PWD=/c/real; if true; then :; fi; rm -rf "$PWD"'), 'ask');
 });
 
-test('a cd that may not run leaves both folders possible', () => {
+test('a cd may fail, so only commands chained to it by && run in the new folder', () => {
   const command = 'cd /c/proj; [ -d /tmp/w ] && cd /tmp/w; rm -rf src';
   assert.equal(decision(command), 'ask');
   assert.match(reason(command), /C:\\proj\\src/);
   assert.equal(decision('cd /tmp/w && rm -rf src'), 'none');
   assert.equal(decision('cd /tmp/w && rm -rf src; rm -rf other'), 'ask');
+  assert.equal(decision('cd /tmp/w; rm -rf src'), 'ask');
+  assert.equal(decision('if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out'), 'ask');
+  assert.equal(decision('if [ x ]; then cd /tmp/a && rm -rf out; else cd /tmp/b && rm -rf out; fi'), 'none');
+  assert.equal(decision('cd /tmp/a && T=/tmp/b; rm -rf "$T"'), 'none');
+});
+
+test('case arms reached by ;& or ;;& may also start from the state before the case', () => {
+  assert.equal(decision('T=/c/real; case $y in a) T=/tmp/a;;& b) rm -rf "$T";; esac'), 'ask');
+  assert.equal(decision('T=/c/real; case $y in a) T=/tmp/a;& b) rm -rf "$T";; esac'), 'ask');
 });
 
 test('a value set later in a loop body is possible from the start of the body', () => {
   assert.equal(decision('T=/tmp/a; for i in 1 2; do rm -rf "$T"; T=/c/real; done'), 'ask');
   assert.equal(decision('for i in 1 2; do T=/tmp/x; rm -rf "$T"; done'), 'none');
+  assert.equal(decision('for i in 1 2; do rm -rf "$T/x"; T=/tmp/a; done'), 'ask');
+  assert.equal(decision('A=/tmp/a/b/c; for i in 1 2 3 4; do rm -rf "$A"; A="$A/.."; done'), 'deny');
+  assert.equal(decision('cd /tmp/a && for i in 1 2; do rm -rf out; pushd /c/real; done'), 'ask');
+  assert.equal(decision('D=/tmp/a; cd /tmp/s && for i in 1 2 3; do rm -rf out; cd "$D"; D=/c/real; done'), 'deny');
+  assert.equal(decision('for i in 1 2; do T=/c/real; break; T=/tmp/x; done; rm -rf "$T"'), 'ask');
   assert.equal(decision('for i in 1; do cd /tmp/a; done; rm -rf out'), 'ask');
   assert.equal(decision('while read d; do cd "$d"; done; rm -rf out'), 'deny');
 });
@@ -252,15 +294,15 @@ test('more than eight possible values or paths is a value that cannot be worked 
 
 - [ ] **Step 2: 실패 확인**
 
-Run: `node --import tsx --import ./test/isolate-home.ts --test --test-name-pattern "may not run|&& line|block or after|branches each|loop body|more than eight" test/rm-guard.test.ts`
-Expected: FAIL (첫 시험의 첫 줄이 `'none'` 등)
+Run: `node --import tsx --import ./test/isolate-home.ts --test --test-name-pattern "may not run|&& line|block or after|branches each|cd may fail|;& or ;;&|loop body|more than eight" test/rm-guard.test.ts`
+Expected: FAIL (첫 시험의 첫 줄이 `'none'` 등). 반복문 `break` 줄은 Task 4의 빈 값 규칙 전에는 다른 이유(빈 값 → 현재 폴더)로도 물음이라 지금 PASS일 수 있다.
 
 - [ ] **Step 3: 위 표대로 모드·`before`·블록 프레임·미리 훑기를 `readBash`에 넣는다**
 
 - [ ] **Step 4: 통과 확인**
 
 Run: `node --import tsx --import ./test/isolate-home.ts --test test/rm-guard.test.ts test/rm-dispatch.test.ts test/rm-run.test.ts` 그리고 `npm run typecheck`
-Expected: PASS, 기존 시험 모두 PASS(특히 `a cd inside a subshell does not leak out`, `relative targets follow a literal cd`)
+Expected: PASS. 기존 시험 중 `cd X; rm …`처럼 `;`·줄바꿈 뒤의 상대 경로를 새 폴더 하나로만 기대하던 것(`a cd inside a subshell does not leak out`, `relative targets follow a literal cd` 등)은 사용자 결정(2026-12-10, `cd`는 실패할 수 있다)대로 원래 폴더도 판정하게 기대값을 고친다. 고친 시험마다 커밋 메시지 본문에 한 줄로 적는다. 그 밖의 기존 시험은 그대로 PASS.
 
 - [ ] **Step 5: 커밋**
 
@@ -282,15 +324,24 @@ git commit -m "fix(rm): read an assignment or cd that may not run as every value
 - Produces:
   - `export const MKTEMP_NAME = '<mktemp>'` (`guard.ts`)
   - `mktempDir(command: string, commands: Command[], env: Record<string, string | undefined>, home: string, tmpdirs: string[]): string | null` — `readBash`가 한 번 부른다. `null`이면 이 명령에서 `mktemp`를 인정하지 않는다.
-  - `mktempValue(rawValue: string, dir: string | null): Values | undefined` — 대입 값(이름= 뒤, `QUOTED` 표시 포함)이 `mktemp` 치환 하나면 `[dir + '\\' + MKTEMP_NAME]`, `mktemp` 꼴이지만 인정 못 하면(`dir`이 `null`인 경우 포함) `null`, `mktemp`가 아니면 `undefined`(지금 규칙으로).
+  - `mktempValue(word: Word, rawValue: string, dir: string | null): Values | undefined` — 대입 단어가 `word.dynamic && !word.literal`이고 대입 값(이름= 뒤, `QUOTED` 표시 포함)이 `mktemp` 치환 하나면 `[dir + '\\' + MKTEMP_NAME]`, `mktemp` 꼴이지만 인정 못 하면(`dir`이 `null`인 경우 포함) `null`, `mktemp`가 아니면 `undefined`(지금 규칙으로). 작은따옴표·`\$`로 글자가 된 `'$(mktemp -d)'`는 `dynamic`이 아니라 `undefined`(글자 그대로의 이름)다.
   - `assignValues(word, vars, home, mktempDir: string | null)` — 네 번째 인자를 더해 먼저 `mktempValue`를 본다. Task 3의 반복문 미리 훑기도 같은 값을 넘긴다.
 
 **정할 값:**
 
-- 대입 값 전체가 `^\u0002?\$\(mktemp((?:[ \t]+[A-Za-z0-9._=-]+)*)[ \t]*\)$`여야 한다(공백은 스페이스·탭만, 줄바꿈 안 됨).
-- 인자: `-d` `--directory` `-q` `--quiet` `-u` `--dry-run`, `-[dqu]+` 묶음, `-t` `--tmpdir`(값 없이) 또는 `t`가 든 `-[dqut]+` 묶음, `--suffix=[A-Za-z0-9._-]*`, `-`로 시작하지 않는 템플릿 하나(`[A-Za-z0-9._-]+`). 그 밖은 인정 안 함. 템플릿이 있는데 `t`가 없으면 인정 안 함. (`-dt` 같은 묶음 허용은 내 판단: 뜻이 같다.)
-- `mktempDir`: 명령 글자(따옴표·`\` 뺀)에 `\bTMPDIR\b`(대소문자 구분: `--tmpdir` 옵션은 걸리지 않는다)가 있거나 `setsBuiltName(commands)`이면 `null`. 훅 `env.TMPDIR`가 있으면 `toWindowsPath`(cwd `null`)로 바꿔 경로가 나오고 `tmpdirs` 중 하나와 같거나 그 안일 때만 그 경로, 아니면 `null`. 없으면 `tmpdirs[0]`.
-- 셸 호출 인자 중 `MKTEMP_NAME`이 든 값은 `null`로 넘긴다.
+- 대입 값 전체가 `^\u0002?\$\(mktemp((?:[ \t]+[A-Za-z0-9._=-]+)*)[ \t]*\)\u0002?$`여야 한다(공백은 스페이스·탭만, 줄바꿈 안 됨). 단어가 `dynamic && !literal`이 아니면 `mktemp`로 보지 않는다.
+- 인자: `-d` `--directory` `-q` `--quiet` `-u` `--dry-run`, `-[dqu]+` 묶음, `-t` `--tmpdir`(값 없이) 또는 `t`가 든 `-[dqut]+` 묶음, `--suffix=[A-Za-z0-9._-]*`, `-`로 시작하지 않는 템플릿 하나(`[A-Za-z0-9._-]+`이고 `XXX`(X 세 개 이상)로 끝남: GNU mktemp는 X가 셋보다 적으면 실패해 빈 값을 낸다). 그 밖은 인정 안 함. 템플릿이 있는데 `t`가 없으면 인정 안 함. (`-dt` 같은 묶음 허용은 내 판단: 뜻이 같다.)
+- `mktempDir`: 다음 중 하나면 `null`.
+  - 명령 글자(따옴표·`\` 뺀)에 `\bTMPDIR\b`(대소문자 구분: `--tmpdir` 옵션은 걸리지 않는다)가 있음
+  - `setsBuiltName(commands)`
+  - 명령이 `mktemp`라는 함수나 별칭을 정의함(`mktemp()`, `function mktemp`, `alias mktemp=`): 그 이름이 다른 명령을 부른다
+  - 훅 `env.TMPDIR`가 있는데 `toWindowsPath`(cwd `null`)로 경로가 나오지 않거나, `tmpdirs` 중 하나와 같거나 그 안이 아님
+  그 밖에는 `env.TMPDIR`의 경로, 없으면 `tmpdirs[0]`.
+- **`mktemp`는 실패할 수 있다**: 실패하면 변수에는 빈 문자열이 들어간다(대입 자체는 일어난다). 그래서 Task 3의 `cd`처럼 다룬다.
+  - 대입만 있는 명령의 `T=$(mktemp …)`: 그 명령의 종료 상태가 `mktemp`의 것이므로, 같은 `&&` 줄의 뒤 명령은 자리 표시 값 하나만 본다. 원소가 끝나면(또는 `||`로 끊기면) 값은 `union([''], 자리 표시)`다. 구현: `before`에 `{ had: true, values: [''] }`를 적는다.
+  - `DECLARERS`(`export`·`local`·`declare` 등) 인자의 `T=$(mktemp …)`: 그 명령의 종료 상태는 `mktemp`와 상관없이 0이므로, 바로 `union([''], 자리 표시)`다.
+- **빈 문자열 대상**: `rm`·`rmdir`의 대상 단어가 빈 문자열로 풀린 값은 대상이 아니다(GNU `rm ''`·`rmdir ''`은 아무것도 지우지 않고 실패한다). 지금은 현재 폴더로 읽는다. 다른 값과 이어진 빈 값(`"$T/k"` → `/k`, `"${T}src"` → `src`)은 지금 규칙대로 판정한다. `cd ''`는 bash에서 제자리이므로 `cd`의 빈 값 후보는 지금 폴더 후보 그대로다.
+- 셸 호출 인자 중 `MKTEMP_NAME`이 든 값은 `null`로 넘긴다. 셸 호출의 `cwd`도 `cwds` 중 하나라도 `MKTEMP_NAME`을 담으면 `null`로 넘긴다(`cmd /c`는 `%CD%`를 먼저 풀고 `<`·`>`를 리디렉션으로 읽는다).
 
 - [ ] **Step 1: 실패하는 시험 쓰기**
 
@@ -301,13 +352,28 @@ test('a folder or file mktemp makes in the temp folder is read as a new name ins
   assert.equal(decision('T=$(mktemp -d); echo hi > "$T/a"; rm -rf "$T"'), 'none');
   assert.equal(decision('T="$(mktemp -d -t probe.XXXXXX)" && rm -rf "$T/k"'), 'none');
   assert.equal(decision('T=$(mktemp --suffix=.json); rm -f "$T"'), 'none');
-  assert.equal(decision('T=$(mktemp -d); cd "$T" && rm -rf out'), 'none');
+  assert.equal(decision('d=$(mktemp -d); stage_kit "$d/k" && ls "$d/k"; rm -rf "$d"'), 'none');
+  assert.equal(decision('T=$(mktemp -d) && cd "$T" && rm -rf out'), 'none');
   assert.equal(decision('T=$(mktemp -d); rm -rf "$T"', { env: { TMPDIR: '/c/Users/me/AppData/Local/Temp' } }), 'none');
   assert.equal(decision('T=$(mktemp -d); rm -rf "$T/.."'), 'ask');
   assert.equal(decision('T=$(mktemp -d); rm -rf "$T/../../x"'), 'ask');
   const skipped: Skipped[] = [];
-  readBash('T=$(mktemp -d); rm -rf "$T/k"', { cwd: PROJECT, home: 'C:\\Users\\me', tmpdirs: [TMP], env: {}, probe: { exists: () => true, isIgnored: () => false }, skipped });
+  readBash('T=$(mktemp -d) && rm -rf "$T/k"', { cwd: PROJECT, home: 'C:\\Users\\me', tmpdirs: [TMP], env: {}, probe: { exists: () => true, isIgnored: () => false }, skipped });
   assert.deepEqual(skipped, [{ shown: `${TMP}\\<mktemp>\\k`, why: 'temp' }]);
+});
+
+test('mktemp may fail and leave the variable empty, unless the use is chained to it by &&', () => {
+  assert.equal(decision('T=$(mktemp -d); rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('T=$(mktemp -d) && rm -rf "${T}src"'), 'none');
+  assert.equal(decision('export T=$(mktemp -d) && rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('T=$(mktemp -d); cd "$T"; rm -rf out'), 'ask');
+  assert.equal(decision('rm -rf ""'), 'none');
+  assert.equal(decision('T=; rm -rf "$T"'), 'none');
+});
+
+test('a mktemp text that bash keeps as plain text is a plain name', () => {
+  assert.notEqual(decision("T='$(mktemp -d)'; rm -rf \"$T\""), 'none');
+  assert.notEqual(decision('T="\\$(mktemp -d)"; rm -rf "$T"'), 'none');
 });
 
 test('mktemp is trusted only alone, with known options, a plain name and the usual temp folder', () => {
@@ -323,6 +389,10 @@ test('mktemp is trusted only alone, with known options, a plain name and the usu
     'TMPDIR=/c/x; T=$(mktemp -d); rm -rf "$T"',
     'T=$(mktemp -d); unset TMPDIR; rm -rf "$T"',
     'T=$(mktemp -d); export TMPDIR=/c/x; rm -rf "$T"',
+    'T=$(mktemp -d -t invalid); rm -rf "$T"',
+    'T=$(mktemp -d -t probe.XX); rm -rf "$T"',
+    'mktemp() { echo /c/real; }; T=$(mktemp -d); rm -rf "$T"',
+    'alias mktemp=echo; T=$(mktemp -d); rm -rf "$T"',
   ]) assert.equal(decision(command), 'deny', command);
   assert.equal(decision('T=$(mktemp -d); rm -rf "$T"', { env: { TMPDIR: '/c/x' } }), 'deny');
   assert.equal(decision('T=$(mktemp -d); rm -rf "$T"', { env: { TMPDIR: 'rel' } }), 'deny');
@@ -335,15 +405,19 @@ test('mktemp is trusted only alone, with known options, a plain name and the usu
 test('a mktemp path is never handed to a nested shell', async () => {
   assert.equal((await decide('Bash', 'T=$(mktemp -d); sh -c "rm -rf $T/../../real"'))?.decision, 'deny');
   assert.equal((await decide('Bash', 'T=$(mktemp -d); bash -c "rm -rf $T"'))?.decision, 'deny');
+  const viaCd = (await decide('Bash', 'T=$(mktemp -d) && cd "$T" && cmd //c "rd /s /q %CD%\\\\..\\\\..\\\\real"'))?.decision;
+  assert.ok(viaCd === 'ask' || viaCd === 'deny', String(viaCd));
 });
 ```
+
+기존 시험 `test/rm-guard.test.ts:176`의 `'M=$(mktemp -d); rm -rf $M'`(막음 기대)은 이 Task 뒤 통과가 되므로 `'M=$(date); rm -rf $M'`으로 바꾼다.
 
 - [ ] **Step 2: 실패 확인**
 
 Run: `node --import tsx --import ./test/isolate-home.ts --test --test-name-pattern "mktemp" test/rm-guard.test.ts test/rm-dispatch.test.ts`
-Expected: 첫 시험 FAIL(`'deny'`), 나머지는 지금도 PASS(막음 유지 확인용)
+Expected: 첫 시험과 "may fail" 시험 FAIL(`'deny'`, 빈 값 `'ask'`), 나머지는 지금도 PASS(막음·물음 유지 확인용)
 
-- [ ] **Step 3: `MKTEMP_NAME`, `mktempDir`, `mktempValue`를 만들고 `assignValues`와 셸 인자에 연결한다**
+- [ ] **Step 3: `MKTEMP_NAME`, `mktempDir`, `mktempValue`를 만들고 `assignValues`·Task 3의 `before`·셸 인자와 `cwd`에 연결하고, `rm`·`rmdir`의 빈 문자열 대상을 뺀다**
 
 - [ ] **Step 4: 통과 확인**
 
@@ -373,7 +447,12 @@ git commit -m "feat(rm): read a mktemp result in the same command as a new name 
 - READER(`AssignmentStatementAst`, 기존 조건 그대로): `$a.Right`가 `PipelineAst`이고 원소가 하나인 `CommandAst`이며 `$c.GetCommandName()`이 대소문자 없이 `Join-Path` 또는 `Microsoft.PowerShell.Management\Join-Path`일 때만. `NameOf`는 쓰지 않는다.
   - `$redefines -or $runsScripts`, `$c.Redirections.Count -gt 0`, `SplatOf $c`가 있으면 `@{ dynamic = … }`.
   - `StaticParameterBinder::BindCommand($c, $true)`: `BindingExceptions.Count -eq 0`이고 `BoundParameters`의 키가 정확히 `Path`와 `ChildPath` 둘일 때만 `join`. 아니면 `dynamic`.
-- TS `textOf`의 `join`: 두 값 중 하나라도 `null`이면 `null`. Path에 `*?[`가 있으면, ChildPath가 `^[A-Za-z]:`이면, Path에서 끝 `\`·`/`를 뗀 것이 비면, ChildPath에서 앞뒤 `\`·`/`를 뗀 것이 비면 `null`. 아니면 `Path(끝 구분자 뗌) + '\\' + ChildPath(앞 구분자 뗌)`. 나머지 판정은 `classify`가 한다.
+- TS `textOf`의 `join`: 두 값 중 하나라도 `null`이면 `null`. 다음 중 하나면 `null`:
+  - Path에 `*?[`가 있음
+  - Path에 `:`가 있는데 `^[A-Za-z]:[\\/]`로 시작하는 꼴이 아님(`Env:`, `HKLM:\…`, `Microsoft.PowerShell.Core\FileSystem::…` 같은 공급자 경로, 그리고 `C:`처럼 드라이브 현재 폴더 기준인 꼴: `Join-Path` 결과가 파일 시스템 문자열 잇기와 다르다. 예: `Join-Path Env: '\x'`는 `\x`를 낸다)
+  - ChildPath에 `:`가 있음
+  - Path에서 끝 `\`·`/`를 뗀 것이 비거나, ChildPath에서 앞뒤 `\`·`/`를 뗀 것이 빔
+  아니면 `Path(끝 구분자 뗌) + '\\' + ChildPath(앞 구분자 뗌)`. 나머지 판정은 `classify`가 한다.
 - 배열 값(`Join-Path a,b c`)은 `textOf`가 `null`이다(지금 규칙).
 
 - [ ] **Step 1: 실패하는 시험 쓰기**
@@ -381,12 +460,16 @@ git commit -m "feat(rm): read a mktemp result in the same command as a new name 
 ```ts
 test('Join-Path into a variable is worked out from its two parts', { skip }, async () => {
   const temp = await read('$t = Join-Path $env:TEMP "lawsec-aimodel-check8"; Remove-Item -Recurse -Force $t');
-  assert.deepEqual([temp.deny, temp.targets], [null, []]);
+  assert.deepEqual([temp.deny, temp.failed, temp.targets], [null, [], []]);
+  const skipped = await skippedOf('$t = Join-Path $env:TEMP "lawsec-aimodel-check8"; Remove-Item -Recurse -Force $t');
+  assert.deepEqual(skipped.map((s) => s.why), ['temp']);
+  assert.match(skipped[0].shown, /\\lawsec-aimodel-check8$/);
   assert.deepEqual(await shown('$t = Join-Path C:\\work\\app out; Remove-Item -Recurse $t'), ['C:\\work\\app\\out']);
   assert.deepEqual(await shown('$t = Join-Path "C:\\work\\app\\" "\\out"; Remove-Item $t'), ['C:\\work\\app\\out']);
   assert.deepEqual(await shown('$t = Join-Path -Path src -ChildPath gen; Remove-Item $t'), ['C:\\workspace\\proj\\src\\gen']);
   assert.deepEqual(await shown('$t = Microsoft.PowerShell.Management\\Join-Path $HOME x; Remove-Item $t'), ['C:\\Users\\me\\x']);
-  assert.deepEqual((await read('$t = Join-Path $env:TEMP x; Remove-Item "$t\\y"')).targets, []);
+  const nested = await read('$t = Join-Path $env:TEMP x; Remove-Item "$t\\y"');
+  assert.deepEqual([nested.deny, nested.failed, nested.targets], [null, [], []]);
 });
 
 test('Join-Path is refused unless its name, its two parts and the command around it are plain', { skip }, async () => {
@@ -404,9 +487,15 @@ test('Join-Path is refused unless its name, its two parts and the command around
     '$t = MyModule\\Join-Path $env:TEMP x; Remove-Item $t',
     'function Join-Path { "C:\\real" }; $t = Join-Path $env:TEMP x; Remove-Item $t',
     '$t = Join-Path $env:TEMP x; $t = "C:\\a"; Remove-Item $t',
+    "$t = Join-Path Env: '\\cja-review'; Remove-Item -Recurse $t",
+    '$t = Join-Path HKCU:\\Software x; Remove-Item $t',
+    '$t = Join-Path "C:" x; Remove-Item $t',
+    '$t = Join-Path $env:TEMP "a:b"; Remove-Item $t',
   ]) assert.match(await denied(source), /cannot be worked out/, source);
 });
 ```
+
+`skippedOf(source)`는 이 파일에 없으면 만든다: `read`와 같은 `ctx`에 `skipped: []`를 넣고 같은 판독 함수를 부른 뒤 그 목록을 돌려준다. 이미 같은 일을 하는 도우미가 있으면 그것을 쓴다.
 
 - [ ] **Step 2: 실패 확인**
 
@@ -437,24 +526,28 @@ git commit -m "feat(rm): work out a Join-Path assignment from its two parts in P
 
 **Interfaces:**
 - Produces (`facts.ts`):
-  - `type ShellWord = { parts: { text: string; expand: boolean }[] }` — 작은따옴표 안과 `\` 뒤 글자는 `expand: false`, 큰따옴표 안의 `\$`도 `false`
-  - `shellCommands(text): { words: ShellWord[]; writes: ShellWord[]; after: string | null }[]` — `after`는 `;`(줄바꿈 포함) `&&` `||` `|` `&` `(` `)` 중 하나 또는 `null`
+  - `type ShellWord = { parts: { text: string; expand: boolean; quoted: boolean }[] }` — 작은따옴표 안과 `\` 뒤 글자는 `expand: false`. 큰따옴표 안에서 `\`는 `"` `\` `$` `` ` `` 앞에서만 이스케이프다(그 글자는 `expand: false`, `\$`도). 그 밖의 `\`는 글자로 남는다(`cd "C:\workspace\app\sub"`가 그대로 남아야 한다, `guard.ts:117`과 같은 규칙). `quoted`는 큰따옴표 안인지
+  - `shellCommands(text): { words: ShellWord[]; writes: ShellWord[]; after: string | null }[]` — `after`는 `;`(줄바꿈 포함) `&&` `||` `|` `|&` `&` `(` `)` 중 하나 또는 `null`. 두 글자 연산자(`&&` `||` `|&` `;;`)를 한 글자보다 먼저 맞춘다. 입력은 지금처럼 `stripHeredocs`를 거친 글자다
   - `type ShellStep = { name: string; args: (string | null)[]; writes: (string | null)[]; cwd: string | null }`
-  - `walkShell(call: ToolCall): ShellStep[]` — 단어를 변수로 풀고(못 풀면 `null`), 명령마다 그때의 현재 폴더를 단다. `name`은 앞 키워드(`then` `do` `else` `{` `!` 등)와 접두 대입을 뗀 첫 단어의 basename(소문자, `.exe` 뗌)
+  - `walkShell(call: ToolCall): ShellStep[]` — 단어를 변수로 풀고(못 풀면 `null`), 명령마다 그때의 현재 폴더를 단다. `name`은 앞 키워드(`then` `do` `else` `{` `!` 등, 앞에서부터 모두)와 접두 대입을 뗀 첫 단어의 basename(소문자, `.exe` 뗌)
   - `cpMade(args: (string | null)[]): (string | null)[]` — `cp`가 만드는 경로
   - `createsTarget(call, target)`과 `namesTarget(call, target, folder)`는 시그니처 그대로
 
 **걷는 규칙:**
 
-- 원소 첫 명령: 앞 `after`가 없음·`;`·`&`·`(`·`)`. 블록 깊이: 앞 키워드 `if` `while` `until` `for` `select` `case` `{`에서 +1, `fi` `done` `esac` `}`에서 −1.
-- 대입만 있는 명령: 원소 첫 명령이고 블록 밖이며 파이프라인(`|` 앞뒤)이 아니고, 값에 풀리지 않는 부분(`$`, 백틱)과 `*?[`가 없으면 기억한다. 아니면 그 이름을 지운다. 접두 대입(`P=x touch …`)은 기억하지 않는다.
-- `cd`: 원소 첫 명령이고 블록 밖이며 파이프라인이 아니고 인자가 정확히 하나이며 풀린 값이 `X:\…`·`X:/…`·`/x/…`(드라이브) 또는 상대 경로(현재 폴더를 알 때 `win.resolve`)이면 현재 폴더를 바꾼다. 인자 없음, `~`, `-`, 다른 `/…`, 못 풀림, 조건부, 파이프라인 안이면 현재 폴더는 `null`. 그 밖의 `MOVES`(`pushd`, `popd`, `Set-Location` 등)도 `null`. (조건부 `cd`를 `null`로 두는 것은 내 판단: 이 호출 안에서 어느 폴더였는지 모르면 상대 경로를 세지 않는 쪽이 안전하다.)
-- `(`에서 현재 폴더를 쌓고 `)`에서 되돌린다. 쌓인 것이 없으면 `null`.
-- 대상 비교 `matches(word, cwd, target)`: `pathWord(word) === pathWord(target)`, 또는 `cwd`가 있고 `win.relative(cwd, target)`이 `..`로 시작하지 않는 상대 경로이며 `pathWord(word)`가 그것과 같을 때. 폴더 대상은 `pathWord(word)`가 `대상/`으로 시작해도 가리킨다(`namesTarget`에서만).
-- `cpMade`: `--` 뒤는 모두 피연산자. 값을 받는 옵션 `-S` `--suffix` `-t` `--target-directory`(따로 쓰면 다음 단어가 값, `-t` 묶음은 `t`·`S`가 끝 글자일 때 다음 단어가 값, `=` 꼴은 한 단어). `-t DIR`이 있으면 피연산자마다 `DIR/원본 이름`. 없으면 피연산자 둘: 목적지가 `/`·`\`로 끝나면 `목적지/원본 이름`, 아니면 목적지. 셋 이상: 원본마다 `목적지/원본 이름`. 하나 이하: 없음. 원본 이름은 끝 구분자를 뗀 마지막 경로 조각.
-- `createsTarget`: 셸 호출이면 `walkShell`의 단계 중 `writes`(`>`·`&>`), `touch`·`mkdir` 인자, `curl -o`/`--output` 값, `cp`의 `cpMade` 중 하나가 `matches`면 참. `mv`는 세지 않는다.
-- `namesTarget`: 지금 규칙(파일 경로 비교, `DELETING`이면 거짓, 글자 검색)에 더해, `createsTarget`이 참이거나 `walkShell` 단계의 `args`·`writes` 중 하나가 대상을 가리키면 참.
+- 새 규칙(변수, 호출 안 `cd`, `cp`)은 `call.tool === 'Bash'`인 호출에만 쓴다. PowerShell 호출은 지금 규칙(글자 검색, `MOVES`를 보면 그 뒤로 전체 경로만) 그대로다.
+- 원소 첫 명령: 앞 `after`가 없음·`;`·`&`·`(`·`)`. 블록 깊이: 명령 앞 키워드를 앞에서부터 모두 보며 `if` `while` `until` `for` `select` `case` `{`에서 +1, `fi` `done` `esac` `}`에서 −1(0 밑으로 내려가지 않는다).
+- "남는 명령": 원소 첫 명령이고, 블록 밖이고, 파이프라인(`|`·`|&` 앞뒤)이 아니고, 그 명령이 든 `&&`·`||` 목록이 `&`로 끝나지 않는다(앞으로 훑어 정한다).
+- 대입만 있는 명령: 남는 명령이고 값에 풀리지 않는 부분(`$`, 백틱)과 `*?[`가 없으면 기억한다. 아니면 그 이름을 지운다. 접두 대입(`P=x touch …`)은 기억하지 않는다.
+- 변수 풀기: `$NAME`·`${NAME}`은 기억한 값으로 푼다. 따옴표 밖(`quoted: false`)의 풀이는 값에 공백·탭·줄바꿈이나 `*?[`가 있으면 `null`이다(bash가 나누거나 펼친다: `P='a b'; touch $P`). 이름 끝은 bash 규칙대로(`$P.txt`는 `P` 뒤 `.txt`, `$Px`는 `Px`).
+- `cd`: 남는 명령이고 인자가 정확히 하나이며 풀린 값이 `X:\…`·`X:/…`·`/x/…`(드라이브) 또는 상대 경로(현재 폴더를 알 때 `win.resolve`)이면, **같은 `&&` 줄의 뒤 명령**에서 현재 폴더는 새 폴더다. `cd`는 실패할 수 있으므로 원소가 끝나면(`;`·줄바꿈·`&`, 또는 `||`) 현재 폴더는 `null`이다. 인자 없음, `~`, `-`, 드라이브 현재 폴더 기준(`C:x`, `/^[A-Za-z]:(?![\\/])/`), UNC(`\\…`·`//…`), 다른 `/…`, 못 풀림, 남는 명령이 아님이면 현재 폴더는 `null`. 그 밖의 `MOVES`(`pushd`, `popd` 등)도 `null`. (내 판단: 이 호출 안에서 어느 폴더였는지 모르면 상대 경로를 세지 않는 쪽이 안전하다.)
+- `(`에서 현재 폴더와 기억한 변수를 함께 쌓고 `)`에서 둘 다 되돌린다. 쌓인 것이 없으면 현재 폴더 `null`, 변수는 모두 지운다.
+- 대상 비교 `matches(word, cwd, target)`: `pathWord(word) === pathWord(target)`, 또는 `cwd`가 있고 `win.relative(cwd, target)`이 `..`로 시작하지 않는 상대 경로이며 `pathWord(word)`가 그것과 같을 때. 폴더 대상은(`namesTarget`에서만) 같은 두 비교에서 `pathWord(word)`가 `<전체 경로>/`나 `<cwd 기준 상대 경로>/`로 시작해도 가리킨다(경로 조각 경계를 지킨다: `sub/dd/f.txt`는 `sub\d`를 가리키지 않는다).
+- `cpMade`: 단어 중 하나라도 `null`이면 아무것도 세지 않는다(옵션인지 피연산자인지 알 수 없다). `--` 뒤는 모두 피연산자. 짧은 옵션 묶음은 왼쪽부터 읽고, `t`·`S`를 만나면 묶음의 나머지가 값이며(`-tdir`, `-S.bak`), 나머지가 없으면 다음 단어가 값이다. 긴 옵션 `--target-directory`·`--suffix`는 `=` 꼴이거나 다음 단어가 값이다. `-n` `--no-clobber` `-u` `--update`(`=` 꼴 포함)가 있으면 아무것도 세지 않는다(목적지가 그대로 남을 수 있다). `-t`의 값이 없으면 아무것도 세지 않는다. `-t DIR`이 있으면 피연산자마다 `DIR/원본 이름`. 없으면 피연산자 둘: 목적지가 `/`·`\`로 끝나면 `목적지/원본 이름`, 아니면 목적지. 셋 이상: 원본마다 `목적지/원본 이름`. 하나 이하: 없음. 원본 이름은 끝 구분자를 뗀 마지막 경로 조각이고, 비었거나 `.`·`..`이면 그 원본은 세지 않는다. (`cp a dir`에서 `dir`가 원래 있던 폴더면 `dir`을 세는 셈이지만, 원래 있던 폴더는 생성 시각이 세션보다 앞서 `candidateKind`의 `fresh`에서 걸러진다.)
+- `createsTarget`: Bash 호출이면 `walkShell`의 단계 중 `writes`(`>`·`&>`), `touch`·`mkdir` 인자, `curl -o`/`--output` 값, `cp`의 `cpMade` 중 하나가 `matches`면 참. `mv`는 세지 않는다. PowerShell 호출은 지금 함수 그대로.
+- `namesTarget`: 지금 규칙(파일 경로 비교, `DELETING`이면 거짓, 글자 검색)에 더해, Bash 호출에서 `createsTarget`이 참이거나 `walkShell` 단계의 `args`·`writes` 중 하나가 대상을 가리키면 참.
 - 호출 사이 규칙(`toolCalls`의 `moved`, `MOVING_TOOLS`)은 그대로.
+- 기존 시험 `test/rm-facts.test.ts:172`의 `['cp notes.md probe.txt', file, false]`는 이 Task로 참이 되므로 `['mv notes.md probe.txt', file, false]`로 바꾸고, 148행 시험 이름에서 "only by a redirect, touch, mkdir or curl -o"를 "by a redirect, touch, mkdir, curl -o or cp"로 고친다.
 
 - [ ] **Step 1: 실패하는 시험 쓰기**
 
@@ -474,6 +567,14 @@ test('cp makes its destination, or the source name inside a destination folder; 
   assert.equal(t('cp -- -a.txt b.txt', 'b.txt'), true);
   assert.equal(t('cp a.txt', 'a.txt'), false);
   assert.equal(t('mv a.txt b.txt', 'b.txt'), false);
+  assert.equal(t('cp -tdir a b', 'dir\\a'), true);
+  assert.equal(t('cp -tdir a b', 'b'), false);
+  assert.equal(t('cp -S.bak a b', 'b'), true);
+  assert.equal(t('cp -n a b', 'b'), false);
+  assert.equal(t('cp --no-clobber a b', 'b'), false);
+  assert.equal(t('cp -t', 'a'), false);
+  assert.equal(t('cp "$X" b', 'b'), false);
+  assert.equal(t('cp a .', '.'), false);
   assert.equal(namesTarget(bash('cp src/probe.txt out/'), `${PROJECT}\\out\\probe.txt`, false), true);
 });
 
@@ -489,7 +590,13 @@ test('a literal variable set in the same call is read where the call makes a fil
     'P=probe.txt touch "$P"',
     'P=*.txt; touch "$P"',
     'x && P=probe.txt; touch "$P"',
+    '(P=probe.txt); touch "$P"',
+    'P=probe.txt & touch "$P"',
+    'echo | P=probe.txt; touch "$P"',
   ]) assert.equal(createsTarget(bash(command), target), false, command);
+  assert.equal(createsTarget(bash("P='a b.txt'; touch \"$P\""), `${PROJECT}\\a b.txt`), true);
+  assert.equal(createsTarget(bash("P='a b.txt'; touch $P"), `${PROJECT}\\a b.txt`), false);
+  assert.equal(createsTarget({ ...bash('P=probe.txt; echo x > "$P"'), tool: 'PowerShell' }, target), false);
 });
 
 test('a literal cd in the same call moves where relative names point', () => {
@@ -498,10 +605,11 @@ test('a literal cd in the same call moves where relative names point', () => {
   assert.equal(createsTarget(bash('cd "C:\\workspace\\app\\sub" && touch f.txt'), `${sub}\\f.txt`), true);
   assert.equal(createsTarget(bash('cd sub && touch f.txt'), `${sub}\\f.txt`), true);
   assert.equal(createsTarget(bash('cd sub && touch f.txt'), `${PROJECT}\\f.txt`), false);
-  assert.equal(createsTarget(bash('D=sub; cd "$D"; touch f.txt'), `${sub}\\f.txt`), true);
+  assert.equal(createsTarget(bash('D=sub; cd "$D" && touch f.txt'), `${sub}\\f.txt`), true);
   assert.equal(createsTarget(bash('(cd sub && touch f.txt); touch g.txt'), `${PROJECT}\\g.txt`), true);
   assert.equal(createsTarget(bash('(cd sub && touch f.txt); touch g.txt'), `${sub}\\g.txt`), false);
-  for (const command of ['cd; touch f.txt', 'cd ~; touch f.txt', 'cd -; touch f.txt', 'pushd sub; touch f.txt', 'x && cd sub; touch f.txt', 'ls | cd sub; touch f.txt', 'cd "$X"; touch f.txt']) {
+  assert.equal(createsTarget({ ...bash('cd sub && touch f.txt'), tool: 'PowerShell' }, `${sub}\\f.txt`), false);
+  for (const command of ['cd; touch f.txt', 'cd ~; touch f.txt', 'cd -; touch f.txt', 'pushd sub; touch f.txt', 'x && cd sub; touch f.txt', 'ls | cd sub; touch f.txt', 'cd "$X"; touch f.txt', 'cd sub; touch f.txt', 'cd sub & touch f.txt', 'cd C:sub && touch f.txt', 'cd //srv/share && touch f.txt']) {
     assert.equal(createsTarget(bash(command), `${sub}\\f.txt`), false, command);
     assert.equal(createsTarget(bash(command), `${PROJECT}\\f.txt`), false, command);
   }
@@ -515,6 +623,7 @@ test('a call names the target through its own cd and variables, so a read first 
   assert.equal(gatherFacts(target, { startedAt: START, calls: [read, bash('cd sub && echo x > probe.txt')] }, fakeProbe(), 50)?.existedBefore, true);
   assert.equal(gatherFacts(target, { startedAt: START, calls: [bash('cd "C:/workspace/app/sub" && echo x > probe.txt')] }, fakeProbe(), 50)?.existedBefore, false);
   assert.equal(namesTarget(bash('cd sub && touch d/f.txt'), `${PROJECT}\\sub\\d`, true), true);
+  assert.equal(namesTarget(bash('cd sub && touch dd/f.txt'), `${PROJECT}\\sub\\d`, true), false);
   assert.equal(namesTarget(bash('cd sub && rm probe.txt'), target, false), false);
 });
 ```
@@ -522,7 +631,7 @@ test('a call names the target through its own cd and variables, so a read first 
 - [ ] **Step 2: 실패 확인**
 
 Run: `node --import tsx --import ./test/isolate-home.ts --test test/rm-facts.test.ts`
-Expected: 새 시험 넷 FAIL, 기존 시험 PASS
+Expected: 새 시험 넷 FAIL, 기존 시험 PASS(172행은 Step 1에서 `mv`로 바꾼 뒤)
 
 - [ ] **Step 3: `shellCommands`가 따옴표 종류와 `after`를 기억하게 바꾸고 `walkShell`·`cpMade`를 만든 뒤 `createsTarget`·`namesTarget`을 그 위로 옮긴다**
 
@@ -549,11 +658,12 @@ git commit -m "feat(rm): count files made by cp, through literal variables and a
 **Interfaces:**
 - Produces (`facts.ts`):
   - `agentLogPath(transcript: string, agentId: string): string | null` — `agentId`가 `^[A-Za-z0-9_-]+$`가 아니면 `null`. 폴더 = `transcript`에서 `.jsonl`을 뗀 것. `<폴더>/subagents/agent-<id>.jsonl`, 없으면 `<폴더>/subagents/workflows/*/agent-<id>.jsonl`(한 단계만) 중 처음 있는 것.
-  - `readSessionLog(file: string, options: { agentId?: string | null; maxBytes?: number } = {}): SessionLog | null` — 두 번째 인자가 숫자에서 객체로 바뀐다. 기존 시험의 `readSessionLog(file, 100)`은 `readSessionLog(file, { maxBytes: 100 })`로 고친다.
+  - `readSessionLog(file: string, options: { agentId?: string | null; maxBytes?: number; deadline?: number } = {}): SessionLog | null` — 두 번째 인자가 숫자에서 객체로 바뀐다. 기존 시험의 `readSessionLog(file, 100)`은 `readSessionLog(file, { maxBytes: 100 })`로 고친다. `deadline`은 `Date.now()` 기준 시각(ms)이다.
+  - 파일 읽기는 `stat` 뒤 `readFileSync`가 아니라, 연 파일에서 최대 `maxBytes + 1`바이트만 읽고 `maxBytes`를 넘으면 너무 큰 것으로 본다(사이에 다른 프로세스가 덧붙여도 제한을 넘겨 읽지 않는다). 주 기록과 서브에이전트 기록 모두.
   - `toolCalls(entries, ownSidechain: boolean): { call: ToolCall; at: number }[]` — 내부 전용. `at`은 항목의 `timestamp`, 없으면 앞 항목의 `at`, 그것도 없으면 0. 서브에이전트 파일(`ownSidechain = true`)에서는 `isSidechain: true`를 건너뛰지 않는다.
-- Consumes in `run.ts`: `readSessionLog(input.transcript_path, { agentId: typeof input.agent_id === 'string' ? input.agent_id : null })`
+- Consumes in `run.ts`: `readSessionLog(input.transcript_path, { agentId: typeof input.agent_id === 'string' ? input.agent_id : null, deadline: <사실 수집을 시작한 시각> + FACTS_BUDGET_MS })`. 시작 시각은 `run.ts`가 지금 `elapsed()`로 재는 기준과 같은 것을 쓴다.
 
-**정할 값:** 주 기록이 없거나 첫 시각이 없으면 지금처럼 `null`. `startedAt`은 주 기록의 첫 시각. 서브에이전트 기록이 없거나 크기 제한을 넘거나 읽기 실패면 주 기록만. 합칠 때는 주 기록 뒤에 서브에이전트 기록을 이어 붙이고 `at`으로 안정 정렬한다(같은 시각이면 주 기록 먼저).
+**정할 값:** 주 기록이 없거나 첫 시각이 없으면 지금처럼 `null`. `startedAt`은 주 기록의 첫 시각. 서브에이전트 기록이 없거나 크기 제한을 넘거나 읽기 실패면 주 기록만. 서브에이전트 기록 찾기(`agentLogPath`의 폴더 훑기 포함), 읽기, 합치기는 각 단계 앞에서 `deadline`을 보고, 지났으면 그 자리에서 멈추고 주 기록만 돌려준다. 합칠 때는 주 기록 뒤에 서브에이전트 기록을 이어 붙이고 `at`으로 안정 정렬한다(같은 시각이면 주 기록 먼저).
 
 - [ ] **Step 1: 실패하는 시험 쓰기**
 
@@ -583,6 +693,9 @@ test('a subagent call reads its own log too, merged with the main log by time', 
   const size = fs.statSync(main).size;
   fs.appendFileSync(path.join(dir, 's', 'subagents', 'agent-abc.jsonl'), 'x'.repeat(size));
   assert.deepEqual(readSessionLog(main, { agentId: 'abc', maxBytes: size + 10 })?.calls.map((c) => c.text), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
+  assert.deepEqual(readSessionLog(main, { agentId: 'def', deadline: Date.now() - 1 })?.calls.map((c) => c.text), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
+  fs.mkdirSync(path.join(dir, 's', 'subagents', 'agent-dirlike.jsonl'));
+  assert.deepEqual(texts('dirlike'), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
 });
 ```
 
@@ -634,7 +747,7 @@ git commit -m "feat(rm): read a subagent's own transcript when that subagent del
 
 **Files:**
 - Create (커밋 안 함): `<scratchpad>/replay/replay.ts`, `<scratchpad>/replay/replay.md`
-- 옛 판독기: `git worktree add <scratchpad>/replay/old e075272` (0.6.4)
+- 옛 판독기: `git worktree add <scratchpad>/replay/old e075272` (0.6.4, `chore: version 0.6.4` 커밋이자 이 브랜치의 기준점. 확인함)
 
 **Interfaces:**
 - Consumes: `decideTool(tool, command, ctx, run)`(`src/rm/dispatch.ts`)와 `realPowerShell(env)`(`src/rm/powershell.ts`)을 옛 worktree와 지금 저장소에서 각각 import한다.
@@ -645,7 +758,7 @@ git commit -m "feat(rm): read a subagent's own transcript when that subagent del
 
 - [ ] **Step 2: 두 판독기로 판정**
 
-`ctx = { cwd, home: os.homedir(), tmpdirs: [process.env.TEMP 해석값], env: process.env, probe: { exists: () => true, isIgnored: () => false } }`. 결정은 `none | ask | deny`(실패 물음 포함 `ask`). PowerShell은 각자의 `realPowerShell`로 읽는다.
+`ctx = { cwd, home: os.homedir(), tmpdirs, env: process.env, probe: { exists: () => true, isIgnored: () => false } }`. `tmpdirs`는 훅과 같게 만든다: `[...new Set([os.tmpdir(), env.TEMP, env.TMP].filter(Boolean).map((t) => path.win32.resolve(t)))]`(`src/rm/run.ts:125`와 같은 순서·정규화). 결정은 `none | ask | deny`(실패 물음 포함 `ask`). PowerShell은 각자의 `realPowerShell`로 읽는다.
 
 Run: `node --import tsx <scratchpad>/replay/replay.ts > <scratchpad>/replay/replay.md` (저장소 루트에서)
 Expected: `replay.md`에 (옛 → 새) 결정별 건수 표, 그리고 바뀐 명령마다 한 줄(도구, 옛/새 결정, 명령 앞 200자)
@@ -653,7 +766,7 @@ Expected: `replay.md`에 (옛 → 새) 결정별 건수 표, 그리고 바뀐 �
 - [ ] **Step 3: 바뀐 것 검토**
 
 - `deny → none|ask`: 기대한 변화. 건수와 꼴(mktemp, Join-Path 등)만 센다.
-- `none → ask`: 조건부 대입·`cd`, 임시 폴더 끝 구분자 때문인지 하나하나 확인해 이유를 적는다.
+- `none → ask`: 조건부 대입·`cd`, 실패할 수 있는 `cd`·`mktemp`(사용자 결정 2026-12-10), 임시 폴더 끝 구분자 때문인지 하나하나 확인해 이유를 적는다. 실패할 수 있는 `cd` 때문에 바뀐 건수는 따로 센다(사용자 보고용).
 - `none|ask → deny`, `ask → none`: 하나하나 이유를 적는다. 설계(Global Constraints의 예외)로 설명이 안 되면 그 명령을 시험으로 만들어 해당 Task 파일에서 고치고 다시 돌린다.
 - `cd X && S="<임시>"; rm -rf "$S/…"` 꼴이 모두 그대로인지 따로 센다(spec 16건).
 
@@ -672,7 +785,7 @@ Expected: worktree 목록에서 사라짐. `replay.md`는 Task 9에서 볼트에
 - [ ] **Step 1: README 고치기**
 
 - 8행 `rm`: "up to three tool calls of this session that name the target" → 지우는 쪽이 서브에이전트면 그 서브에이전트 자기 호출도 들어간다고 적는다.
-- 123행 근처 "A target cannot be worked out when it uses:" 목록의 Bash 항목: 같은 명령의 `X=$(mktemp …)`(옵션 `-d` `-q` `-u` `-t` `--tmpdir` `--suffix=`와 평범한 이름만, `TMPDIR`을 건드리지 않을 때)는 임시 폴더 안의 새 이름으로 읽는다. `if`·`case`·반복문·`{}`·`&&`·`||`·파이프라인으로 실행될지 모르는 대입·`cd`는 가능한 값 모두로 판정하고(값이 없던 변수는 빈 값도), 가능한 값이 8개를 넘으면 알 수 없는 값이다. PowerShell 항목: 같은 명령의 `$x = Join-Path <a> <b>`는 두 값을 알 때 경로로 계산한다. "command substitution, or in PowerShell any expression such as `(Join-Path …)`" 줄은 위 두 예외를 가리키게 고친다.
+- 123행 근처 "A target cannot be worked out when it uses:" 목록의 Bash 항목: 같은 명령의 `X=$(mktemp …)`(옵션 `-d` `-q` `-u` `-t` `--tmpdir` `--suffix=`와 평범한 이름만, `TMPDIR`을 건드리지 않을 때)는 임시 폴더 안의 새 이름으로 읽는다. `if`·`case`·반복문·`{}`·`&&`·`||`·파이프라인·백그라운드로 실행될지 모르는 대입·`cd`는 가능한 값 모두로 판정하고(값이 없던 변수는 빈 값도), 가능한 값이 8개를 넘으면 알 수 없는 값이다. `cd`와 `mktemp`는 실패할 수 있어 `&&`로 이어진 명령만 새 폴더·새 이름 하나로 읽고, `;`·줄바꿈 뒤에는 원래 폴더·빈 값도 판정한다. `rm ""`처럼 빈 문자열 대상은 지우는 것이 없다. 반복문 몸통에서 바뀌는 변수로 다시 대입하거나 `cd`하면 알 수 없는 값이다. PowerShell 항목: 같은 명령의 `$x = Join-Path <a> <b>`는 두 값을 알 때 경로로 계산한다. "command substitution, or in PowerShell any expression such as `(Join-Path …)`" 줄은 위 두 예외를 가리키게 고친다.
 - 178행 표 "A file or folder this session made"의 첫 칸: `cp`(목적지, 또는 목적지 폴더 안의 원본 이름; `mv`는 세지 않음), 같은 호출 안의 글자 그대로 쓴 변수(`P=out.json; echo x > "$P"`)와 글자 `cd` 뒤 상대 경로, 지우는 쪽이 서브에이전트면 그 서브에이전트가 만든 것.
 - 한계 문단: "A variable assigned only in a `&&` line, with no value before it, keeps the assigned value even though a failed step before it leaves the variable empty or inherited: `false && P=/tmp/; rm -rf "${P}src"` deletes `./src` but is read as `/tmp/src`."
 
@@ -708,12 +821,12 @@ git commit -m "chore: version 0.7.0"
 - [ ] **Step 1: 설치**
 
 Run: `npm pack` 그리고 `npm i -g ./delt-claude-jev-advisor-0.7.0.tgz` 그리고 `claude-jev-advisor install rm`
-Expected: `claude-jev-advisor --version`(또는 `status`)이 0.7.0
+Expected: `npm ls -g @delt/claude-jev-advisor --depth=0`이 `0.7.0`, `claude-jev-advisor status`가 rm 훅이 설치되고 켜져 있다고 보여 줌(`--version` 명령은 없고 `status`는 버전을 찍지 않는다)
 
 - [ ] **Step 2: 새 세션에서 확인 (사용자에게 새 세션을 열어 달라고 요청)**
 
 - `T=$(mktemp -d) && echo hi > "$T/a" && rm -rf "$T"`가 묻지 않고 통과
-- PowerShell `$t = Join-Path $env:TEMP "cja-check"; New-Item -ItemType Directory $t; Remove-Item -Recurse $t`가 묻지 않고 통과
+- PowerShell: 먼저 쓰지 않은 이름을 하나 정한다(`cja-check-<지금 시각 숫자>`, `Test-Path`로 없음을 확인). 그 이름으로 `$t = Join-Path $env:TEMP "cja-check-<숫자>"; New-Item -ItemType Directory $t -ErrorAction Stop; Remove-Item -Recurse $t`가 묻지 않고 통과(`New-Item`이 실패하면 `-ErrorAction Stop`으로 그 자리에서 멈춰 다른 폴더를 지우지 않는다)
 - 서브에이전트에게 프로젝트 폴더에 Write로 시험 파일을 만들고 지우게 했을 때, 로그(`~/.claude/claude-jev-advisor/log/<YYYY-MM>.jsonl`)의 그 항목에 `agentId`와 `jev` 필드가 있음
 
 Expected: 셋 다 확인. 하나라도 안 되면 로그 항목(`decision`, `reason`, `skipped`)을 보고 원인을 찾는다.
