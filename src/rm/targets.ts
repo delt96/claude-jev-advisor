@@ -13,7 +13,7 @@ export type Shell = 'bash' | 'powershell' | 'cmd';
 export type SkipReason = 'temp' | 'superpowers' | 'missing' | 'build' | 'drive' | 'whatif';
 export type Skipped = { shown: string; why: SkipReason };
 export type ReadCtx = { cwd: string | null; home: string; tmpdirs: string[]; env: Record<string, string | undefined>; probe: Probe; skipped?: Skipped[]; noMktemp?: boolean };
-export type ShellCall = { name: string; args: (string | null)[]; cwd: string | null; raw: string; piped?: boolean };
+export type ShellCall = { name: string; args: (string | null)[]; cwd: string | null; raw: string; piped?: boolean; noMktemp?: boolean };
 export type ReadResult = { deny: string | null; targets: RmTarget[]; failed: string[]; shells: ShellCall[] };
 export type Resolved = { path: string } | { unc: string } | { unresolvable: string };
 
