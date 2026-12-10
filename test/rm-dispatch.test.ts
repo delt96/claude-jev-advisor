@@ -159,3 +159,10 @@ test('a nested shell adds its passed-over targets to the same list', async () =>
   assert.equal(skipped.length, 1);
   assert.equal(skipped[0].why, 'temp');
 });
+
+test('a mktemp path is never handed to a nested shell', async () => {
+  assert.equal((await decide('Bash', 'T=$(mktemp -d) && sh -c "rm -rf $T/../../real"'))?.decision, 'deny');
+  assert.equal((await decide('Bash', 'T=$(mktemp -d) && bash -c "rm -rf $T"'))?.decision, 'deny');
+  const viaCd = (await decide('Bash', 'T=$(mktemp -d) && cd "$T" && cmd //c "rd /s /q %CD%\\\\..\\\\..\\\\real"'))?.decision;
+  assert.ok(viaCd === 'ask' || viaCd === 'deny', String(viaCd));
+});

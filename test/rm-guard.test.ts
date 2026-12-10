@@ -7,15 +7,15 @@ const PROJECT = 'C:\\workspace\\proj';
 const TMP = 'C:\\Users\\me\\AppData\\Local\\Temp';
 const SCRATCH = 'C:/Users/me/AppData/Local/Temp/claude/C--workspace-proj/abc/scratchpad';
 
-type RunOptions = { cwd?: string; exists?: (p: string) => boolean; ignored?: (p: string) => boolean };
+type RunOptions = { cwd?: string; exists?: (p: string) => boolean; ignored?: (p: string) => boolean; env?: Record<string, string> };
 
-function run(command: string, { cwd = PROJECT, exists = () => true, ignored = () => false }: RunOptions = {}) {
+function run(command: string, { cwd = PROJECT, exists = () => true, ignored = () => false, env: extra = {} }: RunOptions = {}) {
   const seen = { exists: [] as string[], ignored: [] as string[] };
   const probe = {
     exists: (p: string) => { seen.exists.push(p); return exists(p); },
     isIgnored: (p: string) => { seen.ignored.push(p); return ignored(p); },
   };
-  const env = { TEMP: TMP, TMP, HOME: 'C:\\Users\\me', USERPROFILE: 'C:\\Users\\me', LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' };
+  const env = { TEMP: TMP, TMP, HOME: 'C:\\Users\\me', USERPROFILE: 'C:\\Users\\me', LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local', ...extra };
   const result = decide({ command, cwd, home: 'C:\\Users\\me', tmpdirs: [TMP], env, probe });
   return { result, seen };
 }
@@ -173,7 +173,7 @@ test('a backslash before a line break joins the lines, as bash reads it', () => 
 });
 
 test('variables that cannot be worked out are denied with a literal-path hint', () => {
-  for (const cmd of ['rm -rf ${OUT}', 'for f in a b; do rm $f; done', 'M=$(mktemp -d); rm -rf $M', 'S=/c/x rm -f $S/a', 'rm -rf ${OUT:-/tmp/x}']) {
+  for (const cmd of ['rm -rf ${OUT}', 'for f in a b; do rm $f; done', 'M=$(date); rm -rf $M', 'S=/c/x rm -f $S/a', 'rm -rf ${OUT:-/tmp/x}']) {
     assert.equal(decision(cmd), 'deny', cmd);
     assert.match(reason(cmd), /literal/, cmd);
   }
@@ -448,4 +448,72 @@ test('a block after && or || may not run, while a group on its own always runs',
   assert.equal(decision('T=/c/real; true || { T=/tmp/a; }; rm -rf "$T"'), 'ask');
   assert.equal(decision('T=$(pwd); { T=/tmp/x; }; rm -rf "$T"'), 'none');
   assert.equal(decision('function f { T=/tmp/x/; }; rm -rf "${T}src"'), 'ask');
+});
+
+test('a folder or file mktemp makes in the temp folder is read as a new name inside it', () => {
+  assert.equal(decision('T=$(mktemp -d); echo hi > "$T/a"; rm -rf "$T"'), 'none');
+  assert.equal(decision('T="$(mktemp -d -t probe.XXXXXX)" && rm -rf "$T/k"'), 'none');
+  assert.equal(decision('T=$(mktemp --suffix=.json); rm -f "$T"'), 'none');
+  assert.equal(decision('d=$(mktemp -d); stage_kit "$d/k" && ls "$d/k"; rm -rf "$d"'), 'none');
+  assert.equal(decision('T=$(mktemp -d) && cd "$T" && rm -rf out'), 'none');
+  assert.equal(decision('T=$(mktemp -d); rm -rf "$T"', { env: { TMPDIR: '/c/Users/me/AppData/Local/Temp' } }), 'none');
+  assert.equal(decision('T=$(mktemp -d); rm -rf "$T/.."'), 'ask');
+  assert.equal(decision('T=$(mktemp -d); rm -rf "$T/../../x"'), 'ask');
+  const skipped: Skipped[] = [];
+  readBash('T=$(mktemp -d) && rm -rf "$T/k"', { cwd: PROJECT, home: 'C:\\Users\\me', tmpdirs: [TMP], env: {}, probe: { exists: () => true, isIgnored: () => false }, skipped });
+  assert.deepEqual(skipped, [{ shown: `${TMP}\\<mktemp>\\k`, why: 'temp' }]);
+});
+
+test('mktemp may fail and leave the variable empty, unless the use is chained to it by &&', () => {
+  assert.equal(decision('T=$(mktemp -d); rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('T=$(mktemp -d) && rm -rf "${T}src"'), 'none');
+  assert.equal(decision('export T=$(mktemp -d) && rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('T=$(mktemp -d); cd "$T"; rm -rf out'), 'ask');
+  assert.equal(decision('rm -rf ""'), 'none');
+  assert.equal(decision('T=; rm -rf "$T"'), 'none');
+  assert.equal(decision('T=/c/real; false && T=$(mktemp -d); rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=$(mktemp -d) U=$(date) && rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('for i in 1 2; do rm -rf "${T}src"; T=$(mktemp -d); done'), 'ask');
+  assert.equal(decision('T=$(mktemp -d -t probe.XXXXXX.json) && rm -f "$T"'), 'none');
+  assert.equal(decision('T=$(mktemp --tmpdir probe.XXXXXX.json) && rm -f "$T"'), 'none');
+});
+
+test('a mktemp result a loop pass sets may also be empty at the next pass', () => {
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do rm -rf "${T}src"; T=$(mktemp -d); done'), 'ask');
+});
+
+test('a mktemp text that bash keeps as plain text is a plain name', () => {
+  assert.notEqual(decision("T='$(mktemp -d)'; rm -rf \"$T\""), 'none');
+  assert.notEqual(decision('T="\\$(mktemp -d)"; rm -rf "$T"'), 'none');
+});
+
+test('mktemp is trusted only alone, with known options, a plain name and the usual temp folder', () => {
+  for (const command of [
+    'T=$(mktemp foo.XXXX); rm -rf "$T"',
+    'T=$(mktemp -p /c/x -d); rm -rf "$T"',
+    'T=$(mktemp --tmpdir=/c/x -d); rm -rf "$T"',
+    "T=$(mktemp -d --suffix=' *'); rm -rf $T",
+    'T=$(mktemp -d; rm -rf /c/real); rm -rf "$T"',
+    'T=$(mktemp -d\nrm -rf /c/real); rm -rf "$T"',
+    'T=$(mktemp -d)x; rm -rf "$T"',
+    'T=$(mktemp -d $X); rm -rf "$T"',
+    'TMPDIR=/c/x; T=$(mktemp -d); rm -rf "$T"',
+    'T=$(mktemp -d); unset TMPDIR; rm -rf "$T"',
+    'T=$(mktemp -d); export TMPDIR=/c/x; rm -rf "$T"',
+    'T=$(mktemp -d -t invalid); rm -rf "$T"',
+    'T=$(mktemp -d -t probe.XX); rm -rf "$T"',
+    'mktemp() { echo /c/real; }; T=$(mktemp -d); rm -rf "$T"',
+    'alias mktemp=echo; T=$(mktemp -d); rm -rf "$T"',
+    'PATH=/c/evil:$PATH; T=$(mktemp -d); rm -rf "$T"',
+    'hash -p /c/evil/mk mktemp; T=$(mktemp -d); rm -rf "$T"',
+    'T=$(mktemp -t probe.XXXXXX.json --suffix=.x); rm -f "$T"',
+  ]) assert.equal(decision(command), 'deny', command);
+  assert.equal(decision('T=$(mktemp -d); rm -rf "$T"', { env: { TMPDIR: '/c/x' } }), 'deny');
+  assert.equal(decision('T=$(mktemp -d); rm -rf "$T"', { env: { TMPDIR: 'rel' } }), 'deny');
+});
+
+test('a mktemp path or a folder under one is handed to a nested shell as unknown', () => {
+  const read = (command: string) => readBash(command, { cwd: PROJECT, home: 'C:\\Users\\me', tmpdirs: [TMP], env: {}, probe: { exists: () => true, isIgnored: () => false } });
+  assert.ok(read('T=$(mktemp -d) && sh -c "rm -rf $T"').shells[0].args.includes(null));
+  assert.equal(read('T=$(mktemp -d) && cd "$T" && cmd //c "dir"').shells[0].cwd, null);
 });
