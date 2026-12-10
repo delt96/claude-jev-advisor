@@ -623,10 +623,14 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     const found: [string, WordToken][] = [];
     const cds: { arg: WordToken | undefined; name: string }[] = [];
     // A ( ) subshell's changes never reach the next pass, so they are not counted.
+    const headers: string[] = [];
     let depth = 0;
     for (const step of body) {
-      if (step.header !== null) changed.add(step.header);
       const inside = depth > 0;
+      if (step.header !== null && !inside) {
+        changed.add(step.header);
+        headers.push(step.header);
+      }
       if (step.opens) depth++;
       else if (step.closes && depth > 0) depth--;
       if (step.pattern || inside) continue;
@@ -641,7 +645,7 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     const reads = (w: WordToken) => w.dynamic && [...w.value.matchAll(REFERENCE)].some((m) => changed.has(m[2] ?? m[4]));
     const collected = new Map<string, Values[]>();
     const add = (name: string, values: Values) => collected.set(name, [...(collected.get(name) ?? []), values]);
-    for (const step of body) if (step.header !== null) add(step.header, null);
+    for (const name of headers) add(name, null);
     for (const [name, w] of found) add(name, reads(w) ? null : assignment(w));
     const folders: Values[] = cds.map(({ arg, name }) => {
       if (name === 'popd' || (name === 'pushd' && !arg)) return null;

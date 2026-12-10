@@ -403,6 +403,9 @@ test('a cd may fail, so only commands chained to it by && run in the new folder'
 test('a function body runs later, so values it reads from variables are unknown', () => {
   assert.equal(decision('D=/tmp/a; f() { T="$D"; }; D=/c/real; f; rm -rf "$T"'), 'deny');
   assert.equal(decision('T=/tmp/a; for i in 1 2; do rm -rf "$T"; for T in /c/real; do :; done; done'), 'deny');
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do (for T in /c/real; do :; done); rm -rf "$T"; done'), 'none');
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do rm -rf "$T"; (for T in /c/real; do :; done); done'), 'none');
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do (select T in /c/real; do break; done); rm -rf "$T"; done'), 'none');
 });
 
 test('case arms reached by ;& or ;;& may also start from the state before the case', () => {
