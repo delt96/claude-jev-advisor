@@ -422,6 +422,14 @@ test('a value set later in a loop body is possible from the start of the body', 
   assert.equal(decision('while read d; do cd "$d"; done; rm -rf out'), 'deny');
 });
 
+test('a subshell in a loop body leaves the next pass and the end of the loop as they were', () => {
+  assert.equal(decision('for i in 1 2; do (cd sub && make); done; rm -rf build'), 'ask');
+  assert.equal(decision('for i in 1 2; do (cd sub && make); rm -rf build; done'), 'ask');
+  assert.equal(decision('for d in a b; do (cd "$d" && make); done; rm -rf build'), 'ask');
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do (T="$T/x"); done; rm -rf "$T"'), 'none');
+  assert.equal(decision('T=/tmp/a; for i in 1 2; do (T=/c/real); rm -rf "$T"; done'), 'none');
+});
+
 test('more than eight possible values or paths is a value that cannot be worked out', () => {
   const nine = ['T=/tmp/0', ...Array.from({ length: 8 }, (_, i) => `if [ x ]; then T=/tmp/${i + 1}; fi`), 'rm -rf "$T"'].join('; ');
   assert.equal(decision(nine), 'deny');
@@ -432,6 +440,8 @@ test('more than eight possible values or paths is a value that cannot be worked 
 test('a block after && or || may not run, while a group on its own always runs', () => {
   assert.equal(decision('T=/c/real; false && if true; then T=/tmp/a; else T=/tmp/b; fi; rm -rf "$T"'), 'ask');
   assert.equal(decision('T=/c/real; false && { T=/tmp/a; }; rm -rf "$T"'), 'ask');
+  assert.equal(decision('false && { P=/tmp/; }; rm -rf "${P}src"'), 'ask');
+  assert.equal(decision('false && if true; then P=/tmp/; else P=/tmp/2/; fi; rm -rf "${P}src"'), 'ask');
   assert.equal(decision('T=/c/real; true || { T=/tmp/a; }; rm -rf "$T"'), 'ask');
   assert.equal(decision('T=$(pwd); { T=/tmp/x; }; rm -rf "$T"'), 'none');
   assert.equal(decision('function f { T=/tmp/x/; }; rm -rf "${T}src"'), 'ask');

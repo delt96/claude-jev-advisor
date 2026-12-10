@@ -622,9 +622,14 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     const changed = new Set<string>();
     const found: [string, WordToken][] = [];
     const cds: { arg: WordToken | undefined; name: string }[] = [];
+    // A ( ) subshell's changes never reach the next pass, so they are not counted.
+    let depth = 0;
     for (const step of body) {
       if (step.header !== null) changed.add(step.header);
-      if (step.pattern) continue;
+      const inside = depth > 0;
+      if (step.opens) depth++;
+      else if (step.closes && depth > 0) depth--;
+      if (step.pattern || inside) continue;
       const rest = stripPrefixes(step.words);
       const assigned = !rest.length ? step.words : DECLARERS.has(commandName(rest[0]) ?? '') ? rest.slice(1) : [];
       for (const w of assigned) if (ASSIGNMENT.test(w.value)) found.push([ASSIGNMENT.exec(w.value)![1], w]);
@@ -669,7 +674,10 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     if (frame.mode === 'maybe') restore(merge([frame.start, snapshot()]));
     else if (frame.mode === 'and') {
       for (const name of new Set([...frame.start.vars.keys(), ...ctx.vars.keys()])) {
-        if (frame.start.vars.has(name) !== ctx.vars.has(name) || !sameValues(frame.start.vars.get(name), ctx.vars.get(name))) note(name, frame.start.vars.has(name), frame.start.vars.get(name) ?? null);
+        if (frame.start.vars.has(name) !== ctx.vars.has(name) || !sameValues(frame.start.vars.get(name), ctx.vars.get(name))) {
+          // A block after && may not run at all, so a name it gave a first value may still be empty.
+          note(name, true, frame.start.vars.has(name) ? frame.start.vars.get(name)! : ['']);
+        }
       }
       if (!sameValues(frame.start.cwds, ctx.cwds)) note(CWD, true, frame.start.cwds);
     }
