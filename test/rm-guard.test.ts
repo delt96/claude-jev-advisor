@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { decide, hookOutput, readBash } from '../src/rm/guard.js';
-import type { Skipped } from '../src/rm/targets.js';
+import { isInside, type Skipped } from '../src/rm/targets.js';
 
 const PROJECT = 'C:\\workspace\\proj';
 const TMP = 'C:\\Users\\me\\AppData\\Local\\Temp';
@@ -314,4 +314,15 @@ test('targets passed over without a decision are collected with the reason', () 
     { shown: 'C:\\workspace\\proj\\missing.txt', why: 'missing' },
     { shown: 'C:\\workspace\\proj\\dist\\b.js', why: 'build' },
   ]);
+});
+
+test('the temp folder itself with a trailing separator asks, a path inside it does not', () => {
+  assert.equal(isInside('C:\\T\\', 'C:\\T'), false);
+  assert.equal(isInside('C:\\T\\a\\', 'C:\\T'), true);
+  assert.equal(isInside('C:\\', 'C:\\'), false);
+  assert.equal(isInside('C:\\a', 'C:\\'), true);
+  assert.equal(decision('rm -rf "$TEMP/"'), 'ask');
+  assert.equal(decision('rm -rf "$TEMP\\\\"'), 'ask');
+  assert.equal(decision('rm -rf "$TEMP/x/"'), 'none');
+  assert.equal(decision('rm -f "$TEMP//"probe.*'), 'none');
 });

@@ -23,7 +23,7 @@ export const emptyRead = (): ReadResult => ({ deny: null, targets: [], failed: [
 export const DELETE_WORDS = /(?<![\w.-])(?:rm|rmdir|del|erase|rd|ri|remove-item)(?![\w-])|(?:\.|::)\s*delete\w*/i;
 
 export function isInside(child: string, parent: string): boolean {
-  const c = child.toLowerCase();
+  const c = child.toLowerCase().replace(/\\+$/, '');
   const p = parent.toLowerCase().replace(/\\+$/, '');
   return c.startsWith(`${p}\\`);
 }
@@ -39,7 +39,7 @@ export function judgePath(p: string, pattern: string | null, ctx: Pick<ReadCtx, 
     return null;
   };
   const narrowPattern = pattern !== null && !/^[*?.]+$/.test(pattern);
-  if (ctx.tmpdirs.some((t) => isInside(p, t) || (narrowPattern && p.toLowerCase() === t.toLowerCase().replace(/\\+$/, '')))) return skip('temp');
+  if (ctx.tmpdirs.some((t) => isInside(p, t) || (narrowPattern && p.toLowerCase().replace(/\\+$/, '') === t.toLowerCase().replace(/\\+$/, '')))) return skip('temp');
   if (segments(p).includes('.superpowers')) return skip('superpowers');
   if (pattern === null && !ctx.probe.exists(p)) return skip('missing');
   if (insideIgnoredBuildDir(p, ctx.probe)) return skip('build');

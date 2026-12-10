@@ -360,3 +360,7 @@ test('other drives and -WhatIf are collected as passed over', { skip }, async ()
   assert.deepEqual(skipped.map((s) => s.why), ['drive', 'whatif']);
   assert.deepEqual(result.targets, []);
 });
+
+test('the temp folder itself with a trailing backslash asks', { skip }, async () => {
+  assert.equal((await read('Remove-Item -Recurse "$env:TEMP\\"')).targets.length, 1);
+});
