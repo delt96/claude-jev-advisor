@@ -603,13 +603,13 @@ function loopBody(steps: Step[], i: number, j: number): Step[] {
 
 const sameValues = (a: Values | undefined, b: Values | undefined) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
-export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skipped }: ReadCtx): ReadResult {
+export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skipped, noMktemp }: ReadCtx): ReadResult {
   const out = emptyRead();
   if (!/\b(?:rm|rmdir|xargs)\b/.test(command) && !SHELL_WORDS.test(command)) return out;
   const commands = splitCommands(tokenize(stripHeredocs(command)));
   const vars: Vars = new Map(KNOWN_ENV.filter((n) => env[n]).map((n): [string, Values] => [n, [env[n] as string]]));
   const ctx: Ctx = { cwds: cwd === null ? null : [cwd], home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
-  const mktemp = mktempDir(command, commands, env, home, tmpdirs);
+  const mktemp = noMktemp ? null : mktempDir(command, commands, env, home, tmpdirs);
   ctx.vars.set('PWD', ctx.cwds);
   const frames: Frame[] = [];
   let element: Element = { before: new Map(), broken: false };

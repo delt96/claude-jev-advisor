@@ -191,3 +191,14 @@ test('a shell started through cmd or PowerShell gets no mktemp, since those shel
     assert.equal((await decide('Bash', command, real))?.decision, 'deny', command);
   }
 });
+
+test('a bash the PowerShell tool or cmd starts gets no mktemp, since the script around it may change Path or TMPDIR', { skip }, async () => {
+  for (const command of [
+    "$env:Path = 'C:\\evil;' + $env:Path; bash -c 'T=$(mktemp -d) && rm -rf $T'",
+    "$env:TMPDIR = 'C:\\x'; bash -c 'T=$(mktemp -d) && rm -rf $T/../y'",
+    "bash -c 'T=$(mktemp -d) && rm -rf $T'",
+    "cmd /c \"bash -c 'T=$(mktemp -d) && rm -rf $T'\"",
+  ]) {
+    assert.equal((await decide('PowerShell', command, real))?.decision, 'deny', command);
+  }
+});
