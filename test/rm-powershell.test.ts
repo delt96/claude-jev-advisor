@@ -405,5 +405,10 @@ test('Join-Path is refused unless its name, its two parts and the command around
     '$t = Join-Path HKCU:\\Software x; Remove-Item $t',
     '$t = Join-Path "C:" x; Remove-Item $t',
     '$t = Join-Path $env:TEMP "a:b"; Remove-Item $t',
+    'iex \'function Join-Path { "C:\\real" }\'; $t = Join-Path $env:TEMP x; Remove-Item -Recurse $t',
+    "Invoke-Expression 'Set-Alias Join-Path Write-Output'; $t = Join-Path $env:TEMP x; Remove-Item $t",
+    "Invoke-Expression -Command 'Set-Alias Join-Path Write-Output'; $t = Join-Path $env:TEMP x; Remove-Item $t",
+    '$c = \'function Join-Path { "C:\\real" }\'; iex $c; $t = Join-Path $env:TEMP x; Remove-Item $t',
+    "iex 'Import-Module .\\m.psm1'; $t = Join-Path $env:TEMP x; Remove-Item $t",
   ]) assert.match(await denied(source), /cannot be worked out/, source);
 });

@@ -184,6 +184,12 @@ $runsScripts = @($root.FindAll({
   param($x)
   $x -is [System.Management.Automation.Language.CommandAst] -and ((([string]$x.InvocationOperator -ne 'Unknown') -and $null -eq (NameOf $x)) -or (NameOf $x) -match '\.(ps1|psm1)$')
 }, $true)).Count -gt 0
+# Code handed over as text (iex 'function Join-Path {...}', Start-Job, Add-Type) can define a function or alias the
+# parser never sees, so $redefines stays false for it.
+$evaluates = @($root.FindAll({
+  param($x)
+  $x -is [System.Management.Automation.Language.CommandAst] -and $dynamics -contains (NameOf $x)
+}, $true)).Count -gt 0
 
 function JoinOf($right) {
   if (-not ($right -is [System.Management.Automation.Language.PipelineAst]) -or $right.PipelineElements.Count -ne 1) { return $null }
@@ -191,7 +197,7 @@ function JoinOf($right) {
   if (-not ($c -is [System.Management.Automation.Language.CommandAst])) { return $null }
   $name = $c.GetCommandName()
   if ($null -eq $name -or @('join-path', 'microsoft.powershell.management\join-path') -notcontains $name.ToLowerInvariant()) { return $null }
-  if ($redefines -or $runsScripts -or $c.Redirections.Count -gt 0 -or $null -ne (SplatOf $c)) { return @{ dynamic = $right.Extent.Text } }
+  if ($redefines -or $runsScripts -or $evaluates -or $c.Redirections.Count -gt 0 -or $null -ne (SplatOf $c)) { return @{ dynamic = $right.Extent.Text } }
   $binding = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($c, $true)
   $keys = @($binding.BoundParameters.Keys)
   if ($binding.BindingExceptions.Count -ne 0 -or $keys.Count -ne 2 -or $keys -notcontains 'Path' -or $keys -notcontains 'ChildPath') { return @{ dynamic = $right.Extent.Text } }
