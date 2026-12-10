@@ -4,10 +4,18 @@ import { DELETE_WORDS, decisionOf, denyReason, emptyRead, judgePath, splitWindow
 export { hookOutput, realProbe, type Probe, type RmDecision, type RmTarget } from './targets.js';
 
 const win = path.win32;
-const SEPARATORS = new Set([';', '&&', '||', '|', '|&', '&', '(', ')']);
+const SEPARATORS = new Set([';', ';;', ';&', ';;&', '&&', '||', '|', '|&', '&', '(', ')']);
+const OPERATORS = [';;&', '&&', '||', '|&', ';;', ';&', ';', '|', '&', '(', ')'];
+// bash reads the next line as part of the same list after these.
+const CONTINUING = new Set(['&&', '||', '|', '|&']);
+const PIPES = new Set(['|', '|&']);
+const LIST_ENDS = new Set([';', ';;', ';&', ';;&', '&']);
+const ARM_ENDS = new Set([';;', ';&', ';;&']);
 const SKIP_WORDS = new Set(['then', 'else', 'elif', 'do', 'while', 'until', 'if', '!', '{', 'time']);
-const HEADER_WORDS = new Set(['for', 'select', 'case']);
-const CLOSING_WORDS = new Set(['done', 'fi', 'esac', '}']);
+const KEYWORDS = new Set(['!', 'time', 'then', 'elif', 'else', 'do', 'if', 'while', 'until', 'for', 'select', 'case', '{', 'fi', 'done', 'esac', '}']);
+const OPENERS = new Set(['if', 'while', 'until', 'for', 'select', 'case', '{']);
+const CLOSERS = new Set(['fi', 'done', 'esac', '}']);
+const MAX_CHOICES = 8;
 const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=/;
 const DECLARERS = new Set(['export', 'readonly', 'declare', 'typeset', 'local']);
 const KNOWN_ENV = ['TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'LOCALAPPDATA'];
@@ -28,9 +36,17 @@ type Expandable = Pick<Word, 'value' | 'dynamic'> & Partial<Pick<Word, 'literal'
 type WordToken = Word & { type: 'word' };
 type Token = WordToken | { type: 'op'; value: string } | { type: 'here' };
 type Command = { words: WordToken[]; after: string | null; here: boolean };
-type Vars = Map<string, string | null>;
+// null: a value that cannot be worked out; otherwise every value the variable or folder may hold.
+type Values = string[] | null;
+type Vars = Map<string, Values>;
+type State = { vars: Vars; cwds: Values };
+type Frame = { kind: 'subshell'; saved: State } | { kind: 'case' };
+// words: the command left after its leading keywords, none for case patterns, which never run;
+// maybe: an assignment or cd here may or may not stay (pipeline, background list, `!`).
+type Step = Command & { keywords: string[]; header: string | null; negated: boolean; pattern: boolean; opens: boolean; closes: boolean; maybe: boolean };
 type BashPath = { path?: string; unknown?: string; unresolvable?: string };
-type Classified = { real?: RmTarget; unresolvable?: string };
+type Classified = { real: RmTarget[]; unresolvable?: string };
+type Candidate = { path: string; pattern: string | null } | { unknown: true };
 
 export type DecideInput = {
   command: string;
@@ -40,7 +56,7 @@ export type DecideInput = {
   env?: Record<string, string | undefined>;
   probe: Probe;
 };
-type Ctx = { cwd: string | null; home: string; tmpdirs: string[]; probe: Probe; skipped?: Skipped[]; vars: Vars; ifs: boolean };
+type Ctx = { cwds: Values; home: string; tmpdirs: string[]; probe: Probe; skipped?: Skipped[]; vars: Vars; ifs: boolean };
 
 export function stripHeredocs(text: string): string {
   const out: string[] = [];
@@ -97,7 +113,13 @@ function tokenize(text: string): Token[] {
   while (i < text.length) {
     const c = text[i];
     if (c === ' ' || c === '\t' || c === '\r') { finish(); i++; continue; }
-    if (c === '\n') { finish(); tokens.push({ type: 'op', value: ';' }); i++; continue; }
+    if (c === '\n') {
+      finish();
+      const last = tokens[tokens.length - 1];
+      if (!(last?.type === 'op' && CONTINUING.has(last.value))) tokens.push({ type: 'op', value: ';' });
+      i++;
+      continue;
+    }
     if (c === '#' && word === null) { while (i < text.length && text[i] !== '\n') i++; continue; }
     if (c === "'") {
       const end = text.indexOf("'", i + 1);
@@ -150,8 +172,9 @@ function tokenize(text: string): Token[] {
       skipNextWord = true;
       continue;
     }
-    const op = ['&&', '||', '|&', ';;', ';', '|', '&', '(', ')'].find((o) => text.startsWith(o, i));
-    if (op) { finish(); tokens.push({ type: 'op', value: op === ';;' ? ';' : op }); i += op.length; continue; }
+    // `;&>file` is a `;` and then a redirection, not the case terminator `;&`.
+    const op = OPERATORS.find((o) => text.startsWith(o, i) && !(o.startsWith(';') && o.endsWith('&') && text[i + o.length] === '>'));
+    if (op) { finish(); tokens.push({ type: 'op', value: op }); i += op.length; continue; }
     const w = start();
     if (c === '~' && w.value === '') w.tilde = true;
     if ('*?['.includes(c)) w.glob = true;
@@ -179,27 +202,56 @@ function splitCommands(tokens: Token[]): Command[] {
   return commands;
 }
 
-// ifs null: an assignment, which bash neither splits nor expands as a wildcard; true: the command may change IFS, so an
-// expansion outside double quotes may split anywhere.
-function expand(word: Expandable, vars: Vars, ifs: boolean | null): string | null {
-  if (!word.dynamic) return word.value;
-  if (word.literal) return null;
-  let known = true;
-  const pattern = /(\u0002?)\$\{([A-Za-z_][A-Za-z0-9_]*)\}|(\u0002?)\$([A-Za-z_][A-Za-z0-9_]*)/g;
-  const out = word.value.replace(pattern, (m: string, q1: string, braced: string | undefined, q2: string | undefined, bare: string | undefined) => {
-    const v = vars.get(braced ?? bare ?? '');
-    const unquoted = ifs !== null && !(q1 || q2);
-    if (typeof v !== 'string' || (unquoted && (ifs || /[\s*?[]/.test(v)))) { known = false; return m; }
-    return v;
-  });
-  return known && !/[$`\u0002]/.test(out) ? out : null;
+function union(...all: Values[]): Values {
+  const out = new Set<string>();
+  for (const values of all) {
+    if (values === null) return null;
+    for (const v of values) out.add(v);
+  }
+  return out.size === 0 || out.size > MAX_CHOICES ? null : [...out];
 }
 
-function assign(word: Word, vars: Vars, home: string): void {
+// A name one state lacks is unset there, which reads as an empty value.
+function merge(states: State[]): State {
+  const vars: Vars = new Map();
+  for (const name of new Set(states.flatMap((s) => [...s.vars.keys()]))) {
+    vars.set(name, union(...states.map((s) => (s.vars.has(name) ? s.vars.get(name)! : ['']))));
+  }
+  return { vars, cwds: union(...states.map((s) => s.cwds)) };
+}
+
+const REFERENCE = /(\u0002?)\$\{([A-Za-z_][A-Za-z0-9_]*)\}|(\u0002?)\$([A-Za-z_][A-Za-z0-9_]*)/g;
+
+// ifs null: an assignment, which bash neither splits nor expands as a wildcard; true: the command may change IFS, so an
+// expansion outside double quotes may split anywhere. A name used twice in one word holds the same value both times.
+function expandAll(word: Expandable, vars: Vars, ifs: boolean | null): Values {
+  if (!word.dynamic) return [word.value];
+  if (word.literal) return null;
+  let choices: Map<string, string>[] = [new Map()];
+  for (const name of new Set([...word.value.matchAll(REFERENCE)].map((m) => m[2] ?? m[4]))) {
+    const values = vars.get(name);
+    if (!values?.length || choices.length * values.length > MAX_CHOICES) return null;
+    choices = choices.flatMap((c) => values.map((v) => new Map(c).set(name, v)));
+  }
+  const out = new Set<string>();
+  for (const choice of choices) {
+    let known = true;
+    const value = word.value.replace(REFERENCE, (m: string, q1: string, braced: string | undefined, q2: string | undefined, bare: string | undefined) => {
+      const v = choice.get(braced ?? bare ?? '')!;
+      const unquoted = ifs !== null && !(q1 || q2);
+      if (unquoted && (ifs || /[\s*?[]/.test(v))) { known = false; return m; }
+      return v;
+    });
+    if (!known || /[$`\u0002]/.test(value)) return null;
+    out.add(value);
+  }
+  return [...out];
+}
+
+function assignValues(word: Word, vars: Vars, home: string): Values {
   const name = ASSIGNMENT.exec(word.value)![1];
-  let value = expand({ value: word.value.slice(name.length + 1), dynamic: word.dynamic, literal: word.literal }, vars, null);
-  if (value !== null && /^~(?:[\\/]|$)/.test(value)) value = home + value.slice(1);
-  vars.set(name, value);
+  const values = expandAll({ value: word.value.slice(name.length + 1), dynamic: word.dynamic, literal: word.literal }, vars, null);
+  return values && union(values.map((v) => (/^~(?:[\\/]|$)/.test(v) ? home + v.slice(1) : v)));
 }
 
 function commandName(word: Word): string | null {
@@ -264,21 +316,40 @@ const DIGITS = /\u0002(?:\$\$|\$\{\$\}|\$\{(PPID)\}|\$(PPID)(?![A-Za-z0-9_]))/g;
 const NO_FOLDER_CHAR = '\u0001';
 
 function classify(target: WordToken, ctx: Ctx): Classified {
-  if (target.brace) return { unresolvable: `brace expansion (${plain(target.value)})` };
-  const value = expand(target, ctx.vars, ctx.ifs);
-  if (value === null) {
+  if (target.brace) return { real: [], unresolvable: `brace expansion (${plain(target.value)})` };
+  const values = expandAll(target, ctx.vars, ctx.ifs);
+  if (values === null) {
     const digits = target.value.replace(DIGITS, (m: string, braced?: string, bare?: string) => (ctx.vars.has(braced ?? bare ?? '') ? m : NO_FOLDER_CHAR));
-    const guess = digits === target.value ? null : expand({ ...target, value: digits }, ctx.vars, ctx.ifs);
-    if (guess !== null) {
-      const c = locate(target, guess, { ...ctx, probe: ASSUME_REAL });
-      if (!c.unresolvable && !c.real) return {};
+    const guesses = digits === target.value ? null : expandAll({ ...target, value: digits }, ctx.vars, ctx.ifs);
+    if (guesses !== null) {
+      const c = locateAll(target, guesses, { ...ctx, probe: ASSUME_REAL });
+      if (!c.unresolvable && !c.real.length) return { real: [] };
     }
-    return { unresolvable: `a shell variable or command substitution that cannot be worked out (${plain(target.value)})` };
+    return { real: [], unresolvable: `a shell variable or command substitution that cannot be worked out (${plain(target.value)})` };
   }
-  return locate(target, value, ctx);
+  return locateAll(target, values, ctx);
 }
 
-function locate(target: WordToken, value: string, ctx: Ctx): Classified {
+function locateAll(target: WordToken, values: string[], ctx: Ctx): Classified {
+  const candidates: Candidate[] = [];
+  for (const value of values) {
+    const found = locate(target, value, ctx);
+    if ('unresolvable' in found) return { real: [], unresolvable: found.unresolvable };
+    candidates.push(...found);
+  }
+  if (candidates.length > MAX_CHOICES) return { real: [], unresolvable: `more than ${MAX_CHOICES} paths it may stand for (${plain(target.value)})` };
+  const real: RmTarget[] = [];
+  const seen = new Set<string>();
+  for (const c of candidates) {
+    const t = 'unknown' in c ? { shown: plain(target.value), path: null } : judgePath(c.path, c.pattern, ctx);
+    if (t === null || seen.has(t.path ?? t.shown)) continue;
+    seen.add(t.path ?? t.shown);
+    real.push(t);
+  }
+  return { real };
+}
+
+function locate(target: WordToken, value: string, ctx: Ctx): Candidate[] | { unresolvable: string } {
   let w: Word = { ...target, value, dynamic: false };
   let pattern: string | null = null;
   if (target.glob) {
@@ -287,10 +358,125 @@ function locate(target: WordToken, value: string, ctx: Ctx): Classified {
     pattern = split.pattern;
     w = { ...w, value: split.dir };
   }
-  const resolved = toWindowsPath(w, ctx.cwd, ctx.home, ctx.tmpdirs[0]);
-  if (resolved.unresolvable) return { unresolvable: resolved.unresolvable };
-  if (resolved.unknown) return { real: { shown: plain(target.value), path: null } };
-  return { real: judgePath(resolved.path!, pattern, ctx) ?? undefined };
+  const at = (cwd: string | null) => toWindowsPath(w, cwd, ctx.home, ctx.tmpdirs[0]);
+  const resolved = at(null);
+  if (resolved.unknown) return [{ unknown: true }];
+  if (resolved.path) return [{ path: resolved.path, pattern }];
+  if (ctx.cwds === null) return { unresolvable: resolved.unresolvable! };
+  return ctx.cwds.map((cwd) => ({ path: at(cwd).path!, pattern }));
+}
+
+function cdValues(arg: WordToken | undefined, name: string, ctx: Ctx): Values {
+  if (name === 'popd') return null;
+  if (!arg) return [ctx.home];
+  const values = expandAll(arg, ctx.vars, ctx.ifs);
+  if (values === null || values.includes('-')) return null;
+  const out: string[] = [];
+  for (const value of values) {
+    const at = (cwd: string | null) => toWindowsPath({ ...arg, value }, cwd, ctx.home, ctx.tmpdirs[0]);
+    const resolved = at(null);
+    if (resolved.path) out.push(resolved.path);
+    else if (resolved.unknown || ctx.cwds === null) return null;
+    else for (const cwd of ctx.cwds) out.push(at(cwd).path!);
+  }
+  return union(out);
+}
+
+const isKeyword = (w: WordToken | undefined, value: string) => w !== undefined && !w.dynamic && w.value === value;
+
+// Reads where each command's leading keywords open or close a block, which words are case patterns, and which
+// commands run in a pipeline or a background list, in one pass that needs no variable values.
+function structure(commands: Command[]): Step[] {
+  const steps: Step[] = [];
+  const kinds: ('case' | 'subshell')[] = [];
+  let inPattern = false;
+  for (const command of commands) {
+    const { words, after } = command;
+    const keywords: string[] = [];
+    let header: string | null = null;
+    let negated = false;
+    let pattern = false;
+    let k = 0;
+    for (;;) {
+      if (inPattern) {
+        if (isKeyword(words[k], 'esac')) {
+          keywords.push('esac');
+          if (kinds[kinds.length - 1] === 'case') kinds.pop();
+          inPattern = false;
+          k++;
+          continue;
+        }
+        pattern = true;
+        k = words.length;
+        break;
+      }
+      const w = words[k];
+      if (w === undefined || w.dynamic || !KEYWORDS.has(w.value)) break;
+      k++;
+      if (w.value === '!') { negated = true; continue; }
+      keywords.push(w.value);
+      if (w.value === 'case') {
+        kinds.push('case');
+        k++;
+        if (isKeyword(words[k], 'in')) k++;
+        inPattern = true;
+      } else if (w.value === 'esac') {
+        if (kinds[kinds.length - 1] === 'case') kinds.pop();
+      } else if (w.value === 'for' || w.value === 'select') {
+        header = words[k]?.value ?? null;
+        k = words.length;
+        break;
+      }
+    }
+    let opens = false;
+    let closes = false;
+    if (pattern) {
+      if (after === ')') inPattern = false;
+    } else if (after === '(') {
+      opens = true;
+      kinds.push('subshell');
+    } else if (after === ')' && kinds[kinds.length - 1] === 'subshell') {
+      closes = true;
+      kinds.pop();
+    } else if (after !== null && ARM_ENDS.has(after) && kinds[kinds.length - 1] === 'case') inPattern = true;
+    steps.push({ ...command, words: pattern ? [] : words.slice(k), keywords, header, negated, pattern, opens, closes, maybe: negated });
+  }
+  markMaybe(steps);
+  return steps;
+}
+
+// A pipeline runs each command in its own subshell, and `a && b & c` runs the whole `a && b` list, blocks included,
+// in the background; under `shopt -s lastpipe` the last command of a pipeline stays, so either value may hold.
+function markMaybe(steps: Step[]): void {
+  type Level = { all: number[]; current: number[]; piped: boolean };
+  const levels: Level[] = [{ all: [], current: [], piped: false }];
+  const mark = (indexes: number[]) => { for (const i of indexes) steps[i].maybe = true; };
+  const close = (pipedAfter: boolean) => {
+    if (levels.length < 2) return;
+    const inner = levels.pop()!;
+    if (inner.piped || pipedAfter) mark(inner.all);
+    const outer = levels[levels.length - 1];
+    outer.all.push(...inner.all);
+    outer.current.push(...inner.all);
+  };
+  steps.forEach((step, i) => {
+    const pipedBefore = i > 0 && !steps[i - 1].pattern && PIPES.has(steps[i - 1].after ?? '');
+    const pipedAfter = !step.pattern && PIPES.has(step.after ?? '');
+    if (pipedBefore || pipedAfter) step.maybe = true;
+    for (const kw of step.keywords) {
+      if (OPENERS.has(kw)) levels.push({ all: [], current: [], piped: pipedBefore });
+      else if (CLOSERS.has(kw)) close(pipedAfter);
+    }
+    const level = levels[levels.length - 1];
+    level.all.push(i);
+    level.current.push(i);
+    if (step.opens) levels.push({ all: [], current: [], piped: pipedBefore });
+    else if (step.closes) close(pipedAfter);
+    else if (!step.pattern && step.after !== null && LIST_ENDS.has(step.after)) {
+      if (step.after === '&') mark(level.current);
+      level.current = [];
+    }
+  });
 }
 
 // A command that sets a variable by a name built while it runs, or runs code the reader does not see, may set IFS.
@@ -321,35 +507,42 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
   const out = emptyRead();
   if (!/\b(?:rm|rmdir|xargs)\b/.test(command) && !SHELL_WORDS.test(command)) return out;
   const commands = splitCommands(tokenize(stripHeredocs(command)));
-  const vars: Vars = new Map(KNOWN_ENV.filter((n) => env[n]).map((n): [string, string] => [n, env[n] as string]));
-  const ctx: Ctx = { cwd, home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
-  const setCwd = (next: string | null) => { ctx.cwd = next; vars.set('PWD', next); };
+  const vars: Vars = new Map(KNOWN_ENV.filter((n) => env[n]).map((n): [string, Values] => [n, [env[n] as string]]));
+  const ctx: Ctx = { cwds: null, home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
+  const setCwds = (next: Values, maybe: boolean) => {
+    ctx.cwds = maybe ? union(ctx.cwds, next) : next;
+    ctx.vars.set('PWD', ctx.cwds);
+  };
+  const setVar = (name: string, next: Values, maybe: boolean) => {
+    ctx.vars.set(name, maybe ? union(ctx.vars.has(name) ? ctx.vars.get(name)! : [''], next) : next);
+  };
+  const single = (values: Values) => (values?.length === 1 ? values[0] : null);
   const deny = (why: string): ReadResult => ({ ...out, deny: denyReason('bash', why) });
-  setCwd(cwd);
-  const stack: (string | null)[] = [];
+  setCwds(cwd === null ? null : [cwd], false);
+  const frames: Frame[] = [];
   let piped = false;
-  for (const { words, after, here } of commands) {
+  for (const step of structure(commands)) {
+    const { words, after, here, maybe } = step;
+    for (const kw of step.keywords) {
+      if (kw === 'case') frames.push({ kind: 'case' });
+      else if (kw === 'esac' && frames[frames.length - 1]?.kind === 'case') frames.pop();
+    }
+    if (step.header !== null) ctx.vars.set(step.header, null);
     const rest = stripPrefixes(words);
     if (!rest.length) {
-      for (const w of words) if (ASSIGNMENT.test(w.value)) assign(w, vars, home);
-    } else if (HEADER_WORDS.has(rest[0].value)) {
-      if (rest[0].value !== 'case' && rest[1]) vars.set(rest[1].value, null);
-    } else if (!CLOSING_WORDS.has(rest[0].value)) {
+      for (const w of words) if (ASSIGNMENT.test(w.value)) setVar(ASSIGNMENT.exec(w.value)![1], assignValues(w, ctx.vars, home), maybe);
+    } else {
       const name = commandName(rest[0]);
       if (name !== null && DECLARERS.has(name)) {
-        for (const w of rest.slice(1)) if (ASSIGNMENT.test(w.value)) assign(w, vars, home);
+        for (const w of rest.slice(1)) if (ASSIGNMENT.test(w.value)) setVar(ASSIGNMENT.exec(w.value)![1], assignValues(w, ctx.vars, home), maybe);
       } else if (name === 'cd' || name === 'pushd' || name === 'popd') {
-        const arg = rest[1];
-        const value = arg ? expand(arg, vars, ctx.ifs) : null;
-        if (name === 'popd' || (arg && (value === null || value === '-'))) setCwd(null);
-        else if (!arg) setCwd(home);
-        else setCwd(toWindowsPath({ ...arg, value: value as string }, ctx.cwd, home, tmpdirs[0]).path ?? null);
+        setCwds(cdValues(rest[1], name, ctx), maybe);
       } else if (name === 'xargs') {
         if (rest.slice(1).some((t) => { const n = commandName(t); return n === 'rm' || n === 'rmdir'; })) return deny('xargs feeding rm');
         if (rest.slice(1).some((t) => SHELLS.has(commandName(t) ?? '')) && DELETE_WORDS.test(rest.slice(1).map((t) => plain(t.value)).join(' '))) return deny('xargs feeding a shell that deletes');
       } else if (name !== null && SHELLS.has(name)) {
-        const args = rest.slice(1).map((t) => (t.brace ? null : expand(t, vars, ctx.ifs)));
-        out.shells.push({ name, args: NATIVE_SHELLS.has(name) ? args.map((a) => nativeArg(a, tmpdirs[0])) : args, cwd: ctx.cwd, raw: rest.map((t) => plain(t.value)).join(' '), ...(piped || here ? { piped: true } : {}) });
+        const args = rest.slice(1).map((t) => (t.brace ? null : single(expandAll(t, ctx.vars, ctx.ifs))));
+        out.shells.push({ name, args: NATIVE_SHELLS.has(name) ? args.map((a) => nativeArg(a, tmpdirs[0])) : args, cwd: single(ctx.cwds), raw: rest.map((t) => plain(t.value)).join(' '), ...(piped || here ? { piped: true } : {}) });
       } else if (name === 'rm' || name === 'rmdir') {
         let options = true;
         for (const t of rest.slice(1)) {
@@ -357,13 +550,20 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
           if (options && !t.dynamic && t.value.length > 1 && t.value.startsWith('-')) continue;
           const c = classify(t, ctx);
           if (c.unresolvable) return deny(c.unresolvable);
-          if (c.real) out.targets.push(c.real);
+          out.targets.push(...c.real);
         }
       }
     }
-    piped = after === '|' || after === '|&' || (piped && !words.length && after === '(');
-    if (after === '(') stack.push(ctx.cwd);
-    if (after === ')' && stack.length) setCwd(stack.pop() ?? null);
+    piped = !step.pattern && (after === '|' || after === '|&' || (piped && !words.length && after === '('));
+    if (step.opens) frames.push({ kind: 'subshell', saved: { vars: new Map(ctx.vars), cwds: ctx.cwds } });
+    else if (step.closes) {
+      const top = frames[frames.length - 1];
+      if (top?.kind === 'subshell') {
+        frames.pop();
+        ctx.vars = top.saved.vars;
+        ctx.cwds = top.saved.cwds;
+      }
+    }
   }
   return out;
 }

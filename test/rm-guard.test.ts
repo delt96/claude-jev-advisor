@@ -326,3 +326,28 @@ test('the temp folder itself with a trailing separator asks, a path inside it do
   assert.equal(decision('rm -rf "$TEMP/x/"'), 'none');
   assert.equal(decision('rm -f "$TEMP//"probe.*'), 'none');
 });
+
+test('a case pattern is no subshell close, so a cd inside the case stays inside the subshell', () => {
+  const command = 'cd /c/x; ( case $y in a) cd /tmp;; esac ); rm -rf src';
+  assert.equal(decision(command), 'ask');
+  assert.match(reason(command), /C:\\x\\src/);
+});
+
+test('an assignment inside a subshell does not leak out', () => {
+  assert.equal(decision('T=/tmp/a; (T=/c/real); rm -rf "$T"'), 'none');
+  assert.equal(decision('T=/c/real; (T=/tmp/a); rm -rf "$T"'), 'ask');
+});
+
+test('an assignment in a pipeline or in the background may or may not stay', () => {
+  assert.equal(decision('T=/c/real; echo | T=/tmp/x; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; echo | export T=/tmp/x; rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; T=/tmp/x & rm -rf "$T"'), 'ask');
+  assert.equal(decision('T=/c/real; T=/tmp/x && echo hi & rm -rf "$T"'), 'ask');
+  assert.equal(decision('cd /c/real; cd /tmp/x && echo hi & rm -rf src'), 'ask');
+});
+
+test('a case pattern word is no command, and keywords chained in one command each open or close their block', () => {
+  assert.equal(decision('cd /c/x; case $y in cd) echo;; esac; rm -rf src'), 'ask');
+  assert.equal(decision('cd /tmp/a && case $y in cd) echo;; esac && rm -rf src'), 'none');
+  assert.equal(decision('cd /tmp/a && case $y in if) echo;; esac && rm -rf src'), 'none');
+});
