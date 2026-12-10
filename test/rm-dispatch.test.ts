@@ -166,3 +166,16 @@ test('a mktemp path is never handed to a nested shell', async () => {
   const viaCd = (await decide('Bash', 'T=$(mktemp -d) && cd "$T" && cmd //c "rd /s /q %CD%\\\\..\\\\..\\\\real"'))?.decision;
   assert.ok(viaCd === 'ask' || viaCd === 'deny', String(viaCd));
 });
+
+test('a nested shell gets no mktemp when the command around it changes what mktemp runs or where it makes the name', async () => {
+  assert.equal(await decide('Bash', `bash -c 'T=$(mktemp -d) && rm -rf "$T"'`), null);
+  for (const command of [
+    `mktemp() { echo /c/real; }; export -f mktemp; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `PATH=/c/evil:$PATH bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `export TMPDIR=/c/x && bash -c 'T=$(mktemp -d) && rm -rf "$T/../y"'`,
+    `TMPDIR=/c/x bash -c 'T=$(mktemp -d) && rm -rf "$T/../y"'`,
+    `PATH=/c/evil:$PATH sh -c "bash -c 'T=\\$(mktemp -d) && rm -rf \\"\\$T\\"'"`,
+  ]) {
+    assert.equal((await decide('Bash', command))?.decision, 'deny', command);
+  }
+});

@@ -799,7 +799,8 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
         if (rest.slice(1).some((t) => SHELLS.has(commandName(t) ?? '')) && DELETE_WORDS.test(rest.slice(1).map((t) => plain(t.value)).join(' '))) return deny('xargs feeding a shell that deletes');
       } else if (name !== null && SHELLS.has(name)) {
         // A shell reads < and > in the placeholder as redirections, and cmd expands %CD% before it does.
-        const unmade = (v: string | null) => (v?.includes(MKTEMP_NAME) ? null : v);
+        // The inner script is read alone, so it cannot see this command change TMPDIR or PATH or define mktemp.
+        const unmade = (v: string | null) => (v?.includes(MKTEMP_NAME) || (mktemp === null && v !== null && /\bmktemp\b/.test(v)) ? null : v);
         const args = rest.slice(1).map((t) => (t.brace ? null : unmade(single(expandAll(t, ctx.vars, ctx.ifs)))));
         const shellCwd = ctx.cwds?.some((c) => c.includes(MKTEMP_NAME)) ? null : single(ctx.cwds);
         out.shells.push({ name, args: NATIVE_SHELLS.has(name) ? args.map((a) => nativeArg(a, tmpdirs[0])) : args, cwd: shellCwd, raw: rest.map((t) => plain(t.value)).join(' '), ...(piped || here ? { piped: true } : {}) });
