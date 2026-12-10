@@ -74,13 +74,16 @@ function resultTypes(entries: Entry[]): Map<string, string> {
   return types;
 }
 
-function toolCalls(entries: Entry[]): ToolCall[] {
+function toolCalls(entries: Entry[], ownSidechain: boolean): { call: ToolCall; at: number }[] {
   const results = resultTypes(entries);
-  const calls: ToolCall[] = [];
+  const calls: { call: ToolCall; at: number }[] = [];
   let message: unknown;
   let moved = false;
+  let at = 0;
   for (const entry of entries) {
-    if (entry.type !== 'assistant' || entry.isSidechain === true || !isRecord(entry.message) || !Array.isArray(entry.message.content)) continue;
+    const stamp = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
+    if (!Number.isNaN(stamp)) at = stamp;
+    if (entry.type !== 'assistant' || (entry.isSidechain === true && !ownSidechain) || !isRecord(entry.message) || !Array.isArray(entry.message.content)) continue;
     if (entry.message.id === undefined || entry.message.id !== message) moved = false;
     message = entry.message.id;
     // Every entry of one message carries the folder the message started in; after a cd in one of its calls, the
@@ -91,24 +94,90 @@ function toolCalls(entries: Entry[]): ToolCall[] {
       if (MOVING_TOOLS.has(block.name)) moved = true;
       const call = callOf(block.name, block.input, typeof block.id === 'string' ? results.get(block.id) : undefined, moved ? null : cwd);
       if (!call) continue;
-      calls.push(call);
+      calls.push({ call, at });
       if (call.kind === 'shell' && CHANGES_FOLDER.test(call.text)) moved = true;
     }
   }
   return calls;
 }
 
-export function readSessionLog(file: string, maxBytes = SESSION_LOG_MAX_BYTES): SessionLog | null {
-  let text: string;
+const AGENT_ID = /^[A-Za-z0-9_-]+$/;
+
+function isFile(p: string): boolean {
   try {
-    if (fs.statSync(file).size > maxBytes) return null;
-    text = fs.readFileSync(file, 'utf8');
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function agentLogPath(transcript: string, agentId: string, deadline = Number.POSITIVE_INFINITY): string | null {
+  if (!AGENT_ID.test(agentId)) return null;
+  const subagents = path.join(transcript.replace(/\.jsonl$/i, ''), 'subagents');
+  const name = `agent-${agentId}.jsonl`;
+  const direct = path.join(subagents, name);
+  if (isFile(direct)) return direct;
+  let workflows: fs.Dirent[];
+  try {
+    workflows = fs.readdirSync(path.join(subagents, 'workflows'), { withFileTypes: true });
   } catch {
     return null;
   }
+  for (const folder of workflows) {
+    if (Date.now() > deadline) return null;
+    if (!folder.isDirectory()) continue;
+    const candidate = path.join(subagents, 'workflows', folder.name, name);
+    if (isFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+// Reads at most maxBytes + 1 from the open file, so a log another process keeps appending to cannot push the read
+// past the limit between a size check and the read.
+function readLimited(file: string, maxBytes: number): string | null {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const buffer = Buffer.alloc(maxBytes + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const read = fs.readSync(fd, buffer, length, buffer.length - length, null);
+      if (read === 0) break;
+      length += read;
+    }
+    return length > maxBytes ? null : buffer.toString('utf8', 0, length);
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export type SessionLogOptions = { agentId?: string | null; maxBytes?: number; deadline?: number };
+
+export function readSessionLog(file: string, options: SessionLogOptions = {}): SessionLog | null {
+  const maxBytes = options.maxBytes ?? SESSION_LOG_MAX_BYTES;
+  const deadline = options.deadline ?? Number.POSITIVE_INFINITY;
+  const text = readLimited(file, maxBytes);
+  if (text === null) return null;
   const entries = parseLines(text);
   const first = entries.find((e) => typeof e.timestamp === 'string' && !Number.isNaN(Date.parse(e.timestamp)));
-  return first ? { startedAt: Date.parse(first.timestamp as string), calls: toolCalls(entries) } : null;
+  if (!first) return null;
+  const startedAt = Date.parse(first.timestamp as string);
+  const own = toolCalls(entries, false);
+  const mainOnly = { startedAt, calls: own.map((c) => c.call) };
+  if (!options.agentId || Date.now() > deadline) return mainOnly;
+  const agentFile = agentLogPath(file, options.agentId, deadline);
+  if (agentFile === null || Date.now() > deadline) return mainOnly;
+  const agentText = readLimited(agentFile, maxBytes);
+  if (agentText === null || Date.now() > deadline) return mainOnly;
+  // Array.prototype.sort is stable, so calls at the same time keep the main log first.
+  const merged = [...own, ...toolCalls(parseLines(agentText), true)].sort((a, b) => a.at - b.at);
+  return { startedAt, calls: merged.map((c) => c.call) };
 }
 
 function normalized(text: string): string {

@@ -51,7 +51,11 @@ type Judged = { items: JudgedTarget[]; calls: Record<string, unknown>[] };
 async function judgeTargets(targets: RmTarget[], input: HookInput, command: string, key: string, keys: string[], config: Config, deps: RmHookDeps, elapsed: () => number): Promise<Judged | null> {
   if (targets.length === 0 || targets.length > MAX_JEV_TARGETS || targets.some((t) => t.path === null)) return null;
   if (typeof input.transcript_path !== 'string') return null;
-  const session = readSessionLog(input.transcript_path);
+  // The facts budget runs on deps.now, which tests fix in the past; the log reader checks Date.now, so hand it what is left.
+  const session = readSessionLog(input.transcript_path, {
+    agentId: typeof input.agent_id === 'string' ? input.agent_id : null,
+    deadline: Date.now() + FACTS_BUDGET_MS - elapsed(),
+  });
   if (!session) return null;
   const found: { target: RmTarget; facts: TargetFacts; kind: Candidate }[] = [];
   for (const target of targets) {

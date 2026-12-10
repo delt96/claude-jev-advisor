@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { candidateKind, createsTarget, gatherFacts, namesTarget, readSessionLog, realFactProbe, type CallKind, type FactProbe, type TargetFacts, type ToolCall } from '../src/rm/facts.js';
+import { agentLogPath, candidateKind, createsTarget, gatherFacts, namesTarget, readSessionLog, realFactProbe, type CallKind, type FactProbe, type TargetFacts, type ToolCall } from '../src/rm/facts.js';
 
 const PROJECT = 'C:\\workspace\\app';
 const START = Date.parse('2026-10-03T01:00:00.000Z');
@@ -54,7 +54,7 @@ test('the session log has the first timestamp and the main-chain calls that touc
       { tool: 'Bash', file: null, text: 'ls', kind: 'shell', cwd: null },
     ],
   });
-  assert.equal(readSessionLog(file, 100), null);
+  assert.equal(readSessionLog(file, { maxBytes: 100 }), null);
   assert.equal(readSessionLog(path.join(os.tmpdir(), 'no-such-cja.jsonl')), null);
 });
 
@@ -454,4 +454,32 @@ test('a call names the target through its own cd and variables, so a read first 
   assert.equal(namesTarget(bash('cd sub && touch d/f.txt'), `${PROJECT}\\sub\\d`, true), true);
   assert.equal(namesTarget(bash('cd sub && touch dd/f.txt'), `${PROJECT}\\sub\\d`, true), false);
   assert.equal(namesTarget(bash('cd sub && rm probe.txt'), target, false), false);
+});
+
+test('a subagent call reads its own log too, merged with the main log by time', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cja-sub-'));
+  const main = path.join(dir, 's.jsonl');
+  const at = (minute: string) => ({ timestamp: `2026-10-03T01:${minute}:00.000Z` });
+  const lines = (rows: object[]) => `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
+  fs.writeFileSync(main, lines([
+    { type: 'user', ...at('00'), message: { content: 'go' } },
+    useTool('Bash', { command: 'echo m1 > m1.txt' }, at('01'), 'b1'),
+    useTool('Bash', { command: 'echo m2 > m2.txt' }, at('03'), 'b2'),
+  ]));
+  fs.mkdirSync(path.join(dir, 's', 'subagents', 'workflows', 'wf1'), { recursive: true });
+  const subRows = [useTool('Bash', { command: 'echo s1 > s1.txt' }, { ...at('02'), isSidechain: true }, 'b9')];
+  fs.writeFileSync(path.join(dir, 's', 'subagents', 'agent-abc.jsonl'), lines(subRows));
+  fs.writeFileSync(path.join(dir, 's', 'subagents', 'workflows', 'wf1', 'agent-def.jsonl'), lines(subRows));
+  const texts = (agentId: string | null) => readSessionLog(main, { agentId })?.calls.map((c) => c.text);
+  assert.deepEqual(texts('abc'), ['echo m1 > m1.txt', 'echo s1 > s1.txt', 'echo m2 > m2.txt']);
+  assert.deepEqual(texts('def'), ['echo m1 > m1.txt', 'echo s1 > s1.txt', 'echo m2 > m2.txt']);
+  assert.equal(readSessionLog(main, { agentId: 'abc' })?.startedAt, Date.parse('2026-10-03T01:00:00.000Z'));
+  for (const agentId of [null, 'nope', '../s/subagents/agent-abc', 'a/b']) assert.deepEqual(texts(agentId), ['echo m1 > m1.txt', 'echo m2 > m2.txt'], String(agentId));
+  assert.equal(agentLogPath(main, '../x'), null);
+  const size = fs.statSync(main).size;
+  fs.appendFileSync(path.join(dir, 's', 'subagents', 'agent-abc.jsonl'), 'x'.repeat(size));
+  assert.deepEqual(readSessionLog(main, { agentId: 'abc', maxBytes: size + 10 })?.calls.map((c) => c.text), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
+  assert.deepEqual(readSessionLog(main, { agentId: 'def', deadline: Date.now() - 1 })?.calls.map((c) => c.text), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
+  fs.mkdirSync(path.join(dir, 's', 'subagents', 'agent-dirlike.jsonl'));
+  assert.deepEqual(texts('dirlike'), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
 });
