@@ -408,6 +408,10 @@ test('a literal variable set in the same call is read where the call makes a fil
     'echo | P=probe.txt; touch "$P"',
     'P=probe.txt; unset P; touch "$P"',
     'P=probe.txt; read P; touch "$P"',
+    'x &&\nP=probe.txt; touch "$P"',
+    'x ||\nP=probe.txt; touch "$P"',
+    'echo |\nP=probe.txt; touch "$P"',
+    'x && # note\n  P=probe.txt; touch "$P"',
   ]) assert.equal(createsTarget(bash(command), target), false, command);
   assert.equal(createsTarget(bash('IFS=,; P=a,b; touch $P'), `${PROJECT}\\a,b`), false);
   assert.equal(createsTarget(bash("P='a b.txt'; touch \"$P\""), `${PROJECT}\\a b.txt`), true);
@@ -429,6 +433,9 @@ test('a literal cd in the same call moves where relative names point', () => {
   assert.equal(createsTarget(bash('cd sub && cd t && touch f.txt'), `${sub}\\t\\f.txt`), true);
   assert.equal(createsTarget(bash('! cd sub && touch f.txt'), `${sub}\\f.txt`), false);
   assert.equal(createsTarget(bash('case $x in a) ;; esac; cd sub && touch f.txt'), `${sub}\\f.txt`), false);
+  assert.equal(createsTarget(bash('cd sub &&\n  touch f.txt'), `${sub}\\f.txt`), true);
+  assert.equal(createsTarget(bash('x ||\n  cd sub && touch f.txt'), `${sub}\\f.txt`), false);
+  assert.equal(createsTarget(bash('ls |\n  cd sub && touch f.txt'), `${sub}\\f.txt`), false);
   assert.equal(namesTarget(bash('cd sub && touch f.txt'), `${PROJECT}\\f.txt`, false), false);
   assert.equal(namesTarget(bash('cd sub && touch f.txt'), `${sub}\\f.txt`, false), true);
   for (const command of ['cd; touch f.txt', 'cd ~; touch f.txt', 'cd -; touch f.txt', 'pushd sub; touch f.txt', 'x && cd sub; touch f.txt', 'ls | cd sub; touch f.txt', 'cd "$X"; touch f.txt', 'cd sub; touch f.txt', 'cd sub & touch f.txt', 'cd C:sub && touch f.txt', 'cd //srv/share && touch f.txt']) {

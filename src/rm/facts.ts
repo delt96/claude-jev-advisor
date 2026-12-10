@@ -217,7 +217,11 @@ export function shellCommands(text: string, posix = true): ShellCommand[] {
     } else if (c === ' ' || c === '\t' || c === '\r') {
       endWord();
     } else if (c === '\n') {
-      endCommand(';');
+      endWord();
+      const empty = current.words.length === 0 && current.writes.length === 0 && current.redirects.length === 0 && redirect === null;
+      const continues = ['&&', '||', '|', '|&'].includes(commands[commands.length - 1]?.after ?? '');
+      // A newline right after &&, ||, | or |& continues the list in bash; it does not end a command.
+      if (!(empty && continues)) endCommand(';');
     } else if (c === ';') {
       if (next === ';') i += 1;
       if (text[i + 1] === '&') i += 1;
