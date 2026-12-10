@@ -800,7 +800,9 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
       } else if (name !== null && SHELLS.has(name)) {
         // A shell reads < and > in the placeholder as redirections, and cmd expands %CD% before it does.
         // The inner script is read alone, so it cannot see this command change TMPDIR or PATH or define mktemp.
-        const unmade = (v: string | null) => (v?.includes(MKTEMP_NAME) || (mktemp === null && v !== null && /\bmktemp\b/.test(v)) ? null : v);
+        // cmd and PowerShell can change them inside the script in too many ways ($env:Path, set path=, Set-Item env:)
+        // to look for, so a bash they start gets no mktemp.
+        const unmade = (v: string | null) => (v?.includes(MKTEMP_NAME) || ((mktemp === null || NATIVE_SHELLS.has(name)) && v !== null && /\bmktemp\b/.test(v)) ? null : v);
         const args = rest.slice(1).map((t) => (t.brace ? null : unmade(single(expandAll(t, ctx.vars, ctx.ifs)))));
         const shellCwd = ctx.cwds?.some((c) => c.includes(MKTEMP_NAME)) ? null : single(ctx.cwds);
         out.shells.push({ name, args: NATIVE_SHELLS.has(name) ? args.map((a) => nativeArg(a, tmpdirs[0])) : args, cwd: shellCwd, raw: rest.map((t) => plain(t.value)).join(' '), ...(piped || here ? { piped: true } : {}) });

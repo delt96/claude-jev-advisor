@@ -179,3 +179,15 @@ test('a nested shell gets no mktemp when the command around it changes what mkte
     assert.equal((await decide('Bash', command))?.decision, 'deny', command);
   }
 });
+
+test('a shell started through cmd or PowerShell gets no mktemp, since those shells change PATH and TMPDIR in any case', async () => {
+  for (const command of [
+    `powershell -Command "\\$env:Path = 'C:\\\\evil;' + \\$env:Path; bash -c 'T=\\$(mktemp -d) && rm -rf \\$T'"`,
+    `cmd //c 'set path=C:\\evil;%path%&& bash -c "T=$(mktemp -d) && rm -rf $T"'`,
+    `cmd //c 'set tmpdir=C:\\x&& bash -c "T=$(mktemp -d) && rm -rf $T/../y"'`,
+    `pwsh -c "Set-Item env:PATH 'C:\\\\evil'; bash -c 'T=\\$(mktemp -d) && rm -rf \\$T'"`,
+    `bash -c "cmd //c 'set Path=C:\\\\evil&& bash -c \\"T=\\$(mktemp -d) && rm -rf \\$T\\"'"`,
+  ]) {
+    assert.equal((await decide('Bash', command, real))?.decision, 'deny', command);
+  }
+});
