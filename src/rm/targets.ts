@@ -6,7 +6,7 @@ const win = path.win32;
 export const BUILD_DIRS: ReadonlySet<string> = new Set(['target', 'build', 'dist', 'out', 'node_modules', 'coverage', '__pycache__', '.pytest_cache', '.gradle', '.next', '.nuxt', '.turbo', '.cache', 'bin', 'obj']);
 const MAX_LISTED = 3;
 
-export type Probe = { exists(p: string): boolean; isIgnored(p: string): boolean };
+export type Probe = { exists(p: string): boolean; isFolder?(p: string): boolean; isIgnored(p: string): boolean };
 export type RmTarget = { shown: string; path: string | null };
 export type RmDecision = { decision: 'ask' | 'deny'; reason: string; targets?: RmTarget[] };
 export type Shell = 'bash' | 'powershell' | 'cmd';
@@ -135,6 +135,9 @@ export function hookOutput({ decision, reason }: RmDecision): string {
 export const realProbe: Probe = {
   exists(p) {
     try { fs.lstatSync(p); return true; } catch { return false; }
+  },
+  isFolder(p) {
+    try { return fs.statSync(p).isDirectory(); } catch { return false; }
   },
   isIgnored(p) {
     const r = spawnSync('git', ['-C', win.dirname(p), 'check-ignore', '-q', '--', p], { timeout: 3000, windowsHide: true });

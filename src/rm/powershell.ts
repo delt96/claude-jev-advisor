@@ -184,8 +184,7 @@ $runsScripts = @($root.FindAll({
   param($x)
   $x -is [System.Management.Automation.Language.CommandAst] -and ((([string]$x.InvocationOperator -ne 'Unknown') -and $null -eq (NameOf $x)) -or (NameOf $x) -match '\.(ps1|psm1)$')
 }, $true)).Count -gt 0
-# Code handed over as text (iex 'function Join-Path {...}', Start-Job, Add-Type) can define a function or alias the
-# parser never sees, so $redefines stays false for it.
+# Code handed over as text (iex 'function Join-Path {...}') can define a function or alias the parser never sees.
 $evaluates = @($root.FindAll({
   param($x)
   $x -is [System.Management.Automation.Language.CommandAst] -and $dynamics -contains (NameOf $x)

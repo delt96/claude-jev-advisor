@@ -123,7 +123,7 @@ READER 스크립트의 대입 처리(`AssignmentStatementAst`, 최상위, `=`)�
   - `cd /c/proj; [ -d /tmp/w ] && cd /tmp/w; rm -rf src` → `C:\proj\src`와 `/tmp/w/src`를 모두 판정 → 물음
   - `if …; then cd a; fi; rm -rf out` → `out`을 원래 폴더와 `a`에서 모두 판정한다.
   - `cd`는 실패할 수 있다(사용자 결정 2026-12-10, 계획 검토 Codex 지적): 실패하면 bash는 원래 폴더에서 다음 명령을 돌린다. 그래서 `cd X && rm …`처럼 `&&`로 이어진 명령만 새 폴더 하나로 읽고, `;`·줄바꿈·블록 끝 뒤에는 원래 폴더도 판정한다. `mktemp`도 실패하면 변수가 빈 문자열이 되므로 같은 방식이다. 막음은 늘지 않고 물음만 늘 수 있다.
-  - 단 훅 시점에 `cd` 대상 폴더가 있으면 그 `cd`는 성공한 것으로 본다(사용자 결정 2026-12-11). 로그 재생에서 "실패할 수 있다"만으로는 통과 → 물음이 93건(두 달) 늘었고, 대부분 이미 있는 scratchpad로의 `cd`였다. 그래서 `cd /tmp/w; rm -rf src`와 `if …; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out`은 폴더가 있으면 통과, 없으면 물음이다. 같은 명령 안에서 그 폴더를 먼저 지우거나 옮기는 경우는 틀릴 수 있다(한계).
+  - 단 `plain` 모드의 `cd`·`pushd`가 옵션 없이 피연산자를 하나 받고 가능한 값이 모두 훅 시점에 존재하는 폴더를 가리키며 `MKTEMP_NAME`을 담지 않으면 성공으로 본다(사용자 결정 2026-12-11). 로그 재생에서 "실패할 수 있다"만으로는 통과 → 물음이 93건(두 달) 늘었고, 대부분 이미 있는 scratchpad로의 `cd`였다. 그래서 `cd /tmp/w; rm -rf src`와 `if …; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out`은 폴더가 있으면 통과, 없으면 물음이다. 같은 명령 안에서 그 폴더를 먼저 지우거나 옮기는 경우는 틀릴 수 있다(한계).
   - 3에서 정한 "`cd`의 인자가 값이 여러 개면 `cwd = null`"은 이 규칙으로 바꾼다. 인자의 가능한 값마다 가능한 폴더가 하나씩 생긴다. 하나라도 풀 수 없으면 지금처럼 `null`이다.
   - 상대 경로 대상은 가능한 폴더마다 풀어 판정한다. 3의 조합 상한(8)은 폴더 후보까지 포함해 센다.
 - 반복문(`for`·`while`·`until`·`select`): 반복 몸통(`do` … `done`) 안에서 대입되거나 `cd`되는 이름(현재 폴더 포함)은 몸통에 들어갈 때부터 "이전 값 또는 몸통 안의 값들"로 본다. 몸통을 끝까지 미리 훑어 대입을 모은 뒤, 몸통 처음부터 그 묶음으로 읽는다. 몸통이 끝나면 3의 블록 규칙대로 "둘 중 하나"다.
@@ -132,7 +132,7 @@ READER 스크립트의 대입 처리(`AssignmentStatementAst`, 최상위, `=`)�
 
 ### 3-2. 임시 폴더 자체를 임시 폴더 안으로 읽는 기존 빈틈 (src/rm/targets.ts)
 
-`isInside(child, parent)`가 `child` 끝의 `\`를 떼지 않는다. 그래서 `rm -rf "$TEMP/"`, `rm -rf "$TEMP\\"`, `Remove-Item -Recurse "$env:TEMP\"`처럼 임시 폴더 자체에 끝 구분자가 붙으면 "임시 폴더 안"으로 읽고 그냥 통과시킨다(확인함, 0.6.4). `child`의 끝 `\`를 떼고 비교한다. 드라이브 루트(`C:\`)는 떼지 않는다. 임시 폴더 자체는 지금 `/tmp/`처럼 실제 대상(물음)이 된다. (제미나이 G4)
+`isInside(child, parent)`가 `child` 끝의 `\`를 떼지 않는다. 그래서 `rm -rf "$TEMP/"`, `rm -rf "$TEMP\\"`, `Remove-Item -Recurse "$env:TEMP\"`처럼 임시 폴더 자체에 끝 구분자가 붙으면 "임시 폴더 안"으로 읽고 그냥 통과시킨다(확인함, 0.6.4). `child`의 끝 `\`를 떼고 비교한다. 드라이브 루트(`C:\`)의 끝 구분자도 뗀다. `isInside('C:\\', 'C:\\')`는 거짓이다. 임시 폴더 자체는 지금 `/tmp/`처럼 실제 대상(물음)이 된다. (제미나이 G4)
 
 ### 4. 세션이 만든 파일 판정 (src/rm/facts.ts, src/rm/run.ts)
 
@@ -152,7 +152,7 @@ READER 스크립트의 대입 처리(`AssignmentStatementAst`, 최상위, `=`)�
 지금 세는 것: Write(새 파일), `>`·`&>` 리디렉션, `touch`, `mkdir`, `curl -o`. 여기에 더한다.
 
 - `cp`(`mv`는 넣지 않는다, 아래): 옵션과 피연산자를 나눈다. `--` 뒤는 모두 피연산자, 값을 받는 옵션(`-S`/`--suffix`, `-t`/`--target-directory`, `--backup=`·`--reflink=` 등 `=` 꼴)은 값까지 하나로 본다. (제미나이 G9)
-  - `-t DIR`/`--target-directory=DIR`이 없을 때: 피연산자가 정확히 둘이고 목적지가 `/`·`\`로 끝나지 않으면 대상이 목적지와 같을 때 만든 것이다. 피연산자가 둘이고 목적지가 구분자로 끝나면, 대상이 `목적지/원본 이름`과 같을 때 만든 것이다. 셋 이상이면 대상이 `목적지/원본 이름` 중 하나와 같을 때만 만든 것이다(목적지 폴더 자체는 아님). 하나면 만든 것이 없다.
+  - `-t DIR`/`--target-directory=DIR`이 없을 때: 피연산자가 둘이고 목적지가 `/`·`\`로 끝나면 `목적지/원본 이름`을 센다. 끝 구분자가 없으면 `-T`·`--no-target-directory`가 있을 때만 목적지를 센다. 두 조건에 모두 해당하지 않으면 아무것도 세지 않는다. 셋 이상이면 대상이 `목적지/원본 이름` 중 하나와 같을 때만 만든 것이다(목적지 폴더 자체는 아님). 하나면 만든 것이 없다.
   - `-t DIR`이 있을 때: 원본이 하나 이상이어야 하고, 대상이 `DIR/원본 이름` 중 하나와 같을 때만 만든 것이다. DIR 자체는 만든 것이 아니다.
   - (builder check 지적, 제미나이 G9)
   - 덮어쓴 경우도 세는 이유: 원래 내용은 그 명령이 이미 지웠으니, 다시 지워도 잃는 것은 세션이 쓴 내용뿐이다. 지금 `>`도 같은 이유로 덮어쓰기를 센다.
@@ -194,8 +194,8 @@ READER 스크립트의 대입 처리(`AssignmentStatementAst`, 최상위, `=`)�
   - `if false; then P=/tmp/; fi; rm -rf "${P}src"` → 물음
   - `cd /c/x; ( case $y in a) cd /tmp;; esac ); rm -rf src` → 물음
   - `cd /c/proj; [ -d /tmp/w ] && cd /tmp/w; rm -rf src` → 물음
-  - `if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out` → 두 폴더가 있으면 통과, 없으면 물음(사용자 결정 2026-12-10·11)
-  - `cd /tmp/w && rm -rf src` → 통과, `cd /tmp/w; rm -rf src` → `/tmp/w`가 있으면 통과, 없으면 물음
+  - `if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out` → 두 `plain` 모드 `cd`의 폴더가 모두 있으면 통과, 하나라도 없으면 물음(사용자 결정 2026-12-10·11)
+  - `cd /tmp/w && rm -rf src` → 통과, `cd /tmp/w; rm -rf src` → `plain` 모드의 한 피연산자 `/tmp/w`가 훅 시점에 있는 폴더면 통과, 아니면 물음
   - `T=/tmp/a; for i in 1 2; do rm -rf "$T"; T=/c/real; done` → 물음
   - `cp src/probe.txt out/`로 만든 `out/probe.txt`, `cp a b dir`의 `dir` 자체(세지 않음), `P=probe.txt; echo x > '$P'`(세지 않음)
 - 로그 재생: 10-06~12-10 로그의 Bash·PowerShell 삭제 명령을 새 판독기(`readBash`, `readPowerShell`, 파일이 있다고 가정하는 probe)에 다시 넣어 결정을 비교한다. 바뀐 것은 막음 → 통과·물음만 있어야 한다. 통과·물음 → 막음, 물음 → 통과로 바뀐 것은 하나하나 이유를 적는다.

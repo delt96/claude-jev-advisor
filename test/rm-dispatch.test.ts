@@ -170,6 +170,11 @@ test('a mktemp path is never handed to a nested shell', async () => {
 test('a nested shell gets no mktemp when the command around it changes what mktemp runs or where it makes the name', async () => {
   assert.equal(await decide('Bash', `bash -c 'T=$(mktemp -d) && rm -rf "$T"'`), null);
   for (const command of [
+    `export PATH=/c/evil:$PATH; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `export -f mktemp; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `alias mktemp=echo; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `hash -p /c/evil/mk mktemp; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `export PATH=/c/evil:$PATH; cmd //c 'bash -c "T=$(mktemp -d) && rm -rf $T"'`,
     `mktemp() { echo /c/real; }; export -f mktemp; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
     `PATH=/c/evil:$PATH bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
     `export TMPDIR=/c/x && bash -c 'T=$(mktemp -d) && rm -rf "$T/../y"'`,
@@ -202,7 +207,21 @@ test('a cmd delete that only has mktemp in a file or folder name still asks', as
   }
 });
 
+test('nested shell scripts keep literal mktemp text when the outer command changes PATH or TMPDIR', async () => {
+  for (const command of [
+    'export PATH="/c/tools:$PATH"; sh -c "rm -rf /c/workspace/proj/mktemp-cache"',
+    'export PATH="/c/tools:$PATH"; cmd //c "rd /s /q C:\\workspace\\proj\\mktemp-cache"',
+    'export PATH="/c/tools:$PATH"; bash -c "rm -rf /c/workspace/proj/mktemp.log"',
+    'export TMPDIR=/c/x; sh -c "rm -rf /c/workspace/proj/mktemp-cache"',
+  ]) assert.equal((await decide('Bash', command))?.decision, 'ask', command);
+  for (const script of [
+    'echo mktemp; rm -rf /tmp/x',
+    'out=$(mktemp); echo hi > "$out"; rm -rf /tmp/build',
+  ]) assert.equal(await decide('Bash', 'export PATH=/c/evil:$PATH; bash -c ' + bashQuote(script)), null, script);
+});
+
 test('a PowerShell delete that only has mktemp in a file or folder name still asks', { skip }, async () => {
+  assert.equal((await decide('Bash', 'export PATH="/c/tools:$PATH"; powershell -c "Remove-Item -Recurse C:\\workspace\\proj\\mktemp-cache"', real))?.decision, 'ask');
   assert.equal((await decide('Bash', 'powershell -c "Remove-Item -Recurse C:\\\\workspace\\\\proj\\\\mktemp-cache"', real))?.decision, 'ask');
   assert.equal((await decide('PowerShell', 'cmd /c "rd /s /q C:\\workspace\\proj\\mktemp-cache"', real))?.decision, 'ask');
 });

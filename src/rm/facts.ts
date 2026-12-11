@@ -163,8 +163,9 @@ export function readSessionLog(file: string, options: SessionLogOptions = {}): S
   const maxBytes = options.maxBytes ?? SESSION_LOG_MAX_BYTES;
   const deadline = options.deadline ?? Number.POSITIVE_INFINITY;
   const text = readLimited(file, maxBytes);
-  if (text === null) return null;
+  if (text === null || Date.now() > deadline) return null;
   const entries = parseLines(text);
+  if (Date.now() > deadline) return null;
   const first = entries.find((e) => typeof e.timestamp === 'string' && !Number.isNaN(Date.parse(e.timestamp)));
   if (!first) return null;
   const startedAt = Date.parse(first.timestamp as string);
@@ -215,7 +216,7 @@ export function namesTarget(call: ToolCall, target: string, folder: boolean): bo
   if (textMatches(shellRefs(target, null), text) || createsTarget(call, target)) return true;
   return walkShell(call).some((step) => {
     const refs = shellRefs(target, step.cwd).slice(1);
-    return [...step.args, ...step.writes, ...step.redirects].some((word) => word !== null && (matches(word, step.cwd, target, folder) || textMatches(refs, normalized(word))));
+    return [step.command, ...step.prefixValues, ...step.args, ...step.writes, ...step.redirects].some((word) => word !== null && (matches(word, step.cwd, target, folder) || textMatches(refs, normalized(word))));
   });
 }
 
@@ -320,7 +321,7 @@ export function shellCommands(text: string, posix = true): ShellCommand[] {
   return commands;
 }
 
-export type ShellStep = { name: string; args: (string | null)[]; writes: (string | null)[]; redirects: (string | null)[]; cwd: string | null };
+export type ShellStep = { name: string; command: string | null; prefixValues: (string | null)[]; args: (string | null)[]; writes: (string | null)[]; redirects: (string | null)[]; cwd: string | null };
 
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'for', 'select', 'case', 'esac', '{', '}', '!', 'time']);
 const OPENS = new Set(['if', 'while', 'until', 'for', 'select', 'case', '{']);
@@ -333,7 +334,7 @@ const IN_LIST = new Set<ShellAfter | null>(['&&', '||', '|', '|&']);
 
 const commandName = (word: string | null) => win.basename((word ?? '').replace(/\//g, '\\')).replace(/\.exe$/i, '').toLowerCase();
 
-function expandWord(word: ShellWord, vars: Map<string, string>, ifs: boolean): string | null {
+function expandWord(word: ShellWord, vars: Map<string, string>, ifs: boolean | null): string | null {
   let out = '';
   for (const part of word.parts) {
     if (!part.expand) {
@@ -350,8 +351,8 @@ function expandWord(word: ShellWord, vars: Map<string, string>, ifs: boolean): s
       const m = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(rest) ?? /^\$([A-Za-z_][A-Za-z0-9_]*)/.exec(rest);
       const value = m ? vars.get(m[1]) : undefined;
       if (m === null || value === undefined) return null;
-      // Unquoted, bash splits the value on IFS and expands globs in it.
-      if (!part.quoted && (ifs || value === '' || /[\s*?[]/.test(value))) return null;
+      // Bash skips field splitting and glob expansion in assignment values.
+      if (ifs !== null && !part.quoted && (ifs || value === '' || /[\s*?[]/.test(value))) return null;
       out += value;
       k += m[0].length;
     }
@@ -385,6 +386,10 @@ export function walkShell(call: ToolCall): ShellStep[] {
   const known = walked.get(call);
   if (known) return known;
   const commands = shellCommands(stripHeredocs(call.text));
+  const ends = new Array<number>(commands.length);
+  for (let i = commands.length - 1; i >= 0; i--) {
+    ends[i] = i < commands.length - 1 && IN_LIST.has(commands[i].after) ? ends[i + 1] : i;
+  }
   const ifs = /\bIFS\b/.test(call.text);
   const steps: ShellStep[] = [];
   const stack: { cwd: string | null; vars: Map<string, string>; dirty: boolean }[] = [];
@@ -400,9 +405,7 @@ export function walkShell(call: ToolCall): ShellStep[] {
     const first = ELEMENT_START.has(prev);
     chain = first || (chain && prev === '&&');
     const piped = prev === '|' || prev === '|&' || after === '|' || after === '|&';
-    let end = i;
-    while (end < commands.length - 1 && IN_LIST.has(commands[end].after)) end += 1;
-    const background = commands[end].after === '&';
+    const background = commands[ends[i]].after === '&';
     let k = 0;
     let negated = false;
     let opened = false;
@@ -428,9 +431,15 @@ export function walkShell(call: ToolCall): ShellStep[] {
     let m = k;
     while (m < words.length && plain({ parts: words[m].parts.slice(0, 1) }) && ASSIGNMENT.test(words[m].parts[0]?.text ?? '')) m += 1;
     const expand = (w: ShellWord) => expandWord(w, vars, ifs);
-    const name = m < words.length ? commandName(expand(words[m])) : '';
+    const command = m < words.length ? expand(words[m]) : null;
+    const name = commandName(command);
+    const prefixValues = m < words.length ? words.slice(k, m).map((w) => {
+      const length = ASSIGNMENT.exec(w.parts[0].text)![0].length;
+      const [first, ...rest] = w.parts;
+      return expandWord({ parts: [{ ...first, text: first.text.slice(length) }, ...rest] }, vars, null);
+    }) : [];
     const args = words.slice(m + 1).map(expand);
-    steps.push({ name, args, writes: writes.map(expand), redirects: redirects.map(expand), cwd });
+    steps.push({ name, command, prefixValues, args, writes: writes.map(expand), redirects: redirects.map(expand), cwd });
     for (const w of words.slice(k, m)) {
       const [whole, variable, index, append] = ASSIGNMENT.exec(w.parts[0].text) as RegExpExecArray;
       const value = m === words.length && stays && after !== '(' && !index && !append ? literalValue(w, whole.length) : null;
@@ -546,8 +555,8 @@ export function cpMade(args: (string | null)[]): (string | null)[] {
   if (folder !== null) return noFolder || folder === '' ? [] : operands.map((source) => insideFolder(source, folder as string)).filter((p) => p !== null);
   if (operands.length < 2) return [];
   const destination = operands[operands.length - 1];
-  const intoFolder = operands.length > 2 || (!noFolder && /(^|[\\/])\.{0,2}$/.test(destination));
-  if (!intoFolder) return [destination];
+  const intoFolder = operands.length > 2 || /[\\/]$/.test(destination);
+  if (!intoFolder) return noFolder ? [destination] : [];
   return operands.slice(0, -1).map((source) => insideFolder(source, destination)).filter((p) => p !== null);
 }
 
@@ -587,11 +596,17 @@ function createsByText(call: ToolCall, target: string): boolean {
   return false;
 }
 
-export function gatherFacts(target: string, session: SessionLog, probe: FactProbe, maxFiles: number): TargetFacts | null {
+export function gatherFacts(target: string, session: SessionLog, probe: FactProbe, maxFiles: number, deadline = Number.POSITIVE_INFINITY): TargetFacts | null {
+  if (Date.now() > deadline) return null;
   const info = probe.info(target);
   if (!info) return null;
-  const naming = session.calls.filter((call) => namesTarget(call, target, info.folder));
-  return {
+  const naming: ToolCall[] = [];
+  for (const call of session.calls) {
+    if (Date.now() > deadline) return null;
+    if (namesTarget(call, target, info.folder)) naming.push(call);
+  }
+  if (Date.now() > deadline) return null;
+  const facts = {
     path: target,
     folder: info.folder,
     bornAt: info.bornAt,
@@ -603,6 +618,7 @@ export function gatherFacts(target: string, session: SessionLog, probe: FactProb
     existedBefore: naming.length === 0 || !createsTarget(naming[0], target),
     createdBy: naming.length <= CALLS_PER_TARGET ? naming : [naming[0], ...naming.slice(1 - CALLS_PER_TARGET)],
   };
+  return Date.now() > deadline ? null : facts;
 }
 
 export function candidateKind(facts: TargetFacts, startedAt: number): Candidate | null {

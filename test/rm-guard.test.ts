@@ -7,12 +7,13 @@ const PROJECT = 'C:\\workspace\\proj';
 const TMP = 'C:\\Users\\me\\AppData\\Local\\Temp';
 const SCRATCH = 'C:/Users/me/AppData/Local/Temp/claude/C--workspace-proj/abc/scratchpad';
 
-type RunOptions = { cwd?: string; exists?: (p: string) => boolean; ignored?: (p: string) => boolean; env?: Record<string, string> };
+type RunOptions = { cwd?: string; exists?: (p: string) => boolean; isFolder?: (p: string) => boolean; ignored?: (p: string) => boolean; env?: Record<string, string> };
 
-function run(command: string, { cwd = PROJECT, exists = () => true, ignored = () => false, env: extra = {} }: RunOptions = {}) {
+function run(command: string, { cwd = PROJECT, exists = () => true, isFolder, ignored = () => false, env: extra = {} }: RunOptions = {}) {
   const seen = { exists: [] as string[], ignored: [] as string[] };
   const probe = {
     exists: (p: string) => { seen.exists.push(p); return exists(p); },
+    isFolder,
     isIgnored: (p: string) => { seen.ignored.push(p); return ignored(p); },
   };
   const env = { TEMP: TMP, TMP, HOME: 'C:\\Users\\me', USERPROFILE: 'C:\\Users\\me', LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local', ...extra };
@@ -385,19 +386,67 @@ test('if and else branches each start from the state before them, also over seve
 });
 
 test('a cd may fail, so only commands chained to it by && run in the new folder', () => {
+  const missing = { exists: (p: string) => !/\\Temp\\[abw]$/.test(p) };
   const command = 'cd /c/proj; [ -d /tmp/w ] && cd /tmp/w; rm -rf src';
   assert.equal(decision(command), 'ask');
   assert.match(reason(command), /C:\\proj\\src/);
   assert.equal(decision('cd /tmp/w && rm -rf src'), 'none');
-  assert.equal(decision('cd /tmp/w && rm -rf src; rm -rf other'), 'ask');
-  assert.equal(decision('cd /tmp/w; rm -rf src'), 'ask');
-  assert.equal(decision('if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out'), 'ask');
+  assert.equal(decision('cd /tmp/w && rm -rf src; rm -rf other', missing), 'ask');
+  assert.equal(decision('cd /tmp/w; rm -rf src', missing), 'ask');
+  assert.equal(decision('if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out', missing), 'ask');
   assert.equal(decision('if [ x ]; then cd /tmp/a && rm -rf out; else cd /tmp/b && rm -rf out; fi'), 'none');
   assert.equal(decision('cd /tmp/a && T=/tmp/b; rm -rf "$T"'), 'none');
   assert.equal(decision('! cd /tmp/w && rm -rf src'), 'ask');
   assert.equal(decision('cd /tmp/w && for i in 1; do rm -rf src; done'), 'none');
   assert.equal(decision('cd /tmp/w && if [ x ]; then rm -rf src; fi'), 'none');
   assert.equal(decision('cd /tmp/a && case $y in cd|if) echo;; esac && rm -rf src'), 'none');
+});
+
+test('a plain cd or pushd with one existing folder argument succeeds', () => {
+  for (const command of [
+    'cd /tmp/w; rm -rf src',
+    'cd /tmp/w && rm -rf src; rm -rf other',
+    'cd /tmp/w || exit 1; rm -rf src',
+    'if [ x ]; then cd /tmp/a; else cd /tmp/b; fi; rm -rf out',
+    'pushd /tmp/w; rm -rf "$PWD/src"',
+  ]) assert.equal(decision(command), 'none', command);
+  for (const command of [
+    'test -n "$CI" && cd /tmp/w; rm -rf src',
+    'git pull && cd /tmp/w; rm -rf src',
+    'cd /tmp/a /c/real; rm -rf src',
+    'cd -P /tmp/w; rm -rf src',
+    'cd -- /tmp/w; rm -rf src',
+    'D=/tmp/a; true && D=/tmp/b; cd "$D"; rm -rf src',
+  ]) assert.equal(decision(command, { isFolder: (p) => p !== TMP + '\\b' }), 'ask', command);
+  const file = run('cd /c/notes.md; rm -rf src', { isFolder: (p) => p !== 'C:\\notes.md' });
+  assert.equal(file.result?.decision, 'ask');
+  assert.ok(file.result?.targets?.some((target) => target.path === PROJECT + '\\src'));
+  assert.notEqual(decision('cd /c/real; pushd; rm -rf x'), 'none');
+  assert.equal(decision('T=$(mktemp -d) && { cd "$T"; rm -rf out; }'), 'ask');
+});
+
+test('pipelines, subshells and function definitions keep the enclosing && chain open', () => {
+  const missing = { exists: (p: string) => p !== TMP + '\\w' && p !== 'C:\\real' };
+  for (const command of [
+    'cd /tmp/w && echo a | tail -1 && rm f.txt',
+    'cd /tmp/w && (echo a) && rm f.txt',
+    'cd /tmp/w && echo a |& tail && rm f.txt',
+    'cd /tmp/w && (cd sub && echo $(date)) && rm f.txt',
+    'cd /tmp/w && f() { echo; } && rm f.txt',
+  ]) assert.equal(decision(command, missing), 'none', command);
+  for (const command of [
+    'cd /c/real && echo a | tail -1; rm f.txt',
+    'false || cd /tmp/w && echo a | tail; rm f.txt',
+    'cd /tmp/w && echo | cd /c/real && rm f',
+    '(cd /tmp/w && rm a); rm b',
+    'cd /tmp/w && (echo a); rm f.txt',
+  ]) assert.equal(decision(command, missing), 'ask', command);
+  assert.equal(decision('T=/c/real; (T=/tmp/a) && rm -rf "$T"'), 'ask');
+});
+
+test('a function with an if body may leave its variables unset', () => {
+  assert.equal(decision('f() if true; then T=/tmp/a/; else T=/tmp/b/; fi; rm -rf "${T}src"'), 'ask');
+  assert.equal(decision('f() { T=/tmp/x/; }; f; rm -rf "${T}src"'), 'ask');
 });
 
 test('a function body runs later, so values it reads from variables are unknown', () => {
@@ -476,6 +525,66 @@ test('mktemp may fail and leave the variable empty, unless the use is chained to
   assert.equal(decision('for i in 1 2; do rm -rf "${T}src"; T=$(mktemp -d); done'), 'ask');
   assert.equal(decision('T=$(mktemp -d -t probe.XXXXXX.json) && rm -f "$T"'), 'none');
   assert.equal(decision('T=$(mktemp --tmpdir probe.XXXXXX.json) && rm -f "$T"'), 'none');
+});
+
+test('an unconditional mktemp assignment replaces the prior value even on failure', () => {
+  assert.equal(decision('T=/c/real; T=$(mktemp -d); rm -rf "$T"'), 'none');
+  assert.equal(decision('T=/c/real; true && T=$(mktemp -d); rm -rf "$T"'), 'ask');
+});
+
+test('a mktemp placeholder cannot be part of a path with a different prefix', () => {
+  for (const command of [
+    'T=$(mktemp -d) && rm -rf "./$T/../../../sibling"',
+    'T=$(mktemp -d) && rm -rf "x$T/../../../sibling"',
+    'T=$(mktemp -d) && cd "./$T" && rm -rf ../../../sibling',
+  ]) assert.equal(decision(command), 'deny', command);
+  assert.equal(decision('T=$(mktemp -d); echo hi > "$T/a"; rm -rf "$T"'), 'none');
+  assert.equal(decision('T=$(mktemp -d) && cd "$T" && rm -rf out'), 'none');
+});
+
+test('unsupported Bash writes make only mktemp assignments to that name unknown', () => {
+  for (const command of [
+    'T=$(mktemp -d); read T; rm -rf "$T"',
+    'T=$(mktemp -d) && read T && rm -rf "$T"',
+    'T=$(mktemp -d); while read T; do rm -rf "$T"; done',
+    'T=$(mktemp -d); while true; do read T; rm -rf "$T"; done',
+    'T=$(mktemp -d); printf -v T "%s" /c/real; rm -rf "$T"',
+    'T=$(mktemp -d); mapfile T < x; rm -rf "$T"',
+    'T=$(mktemp -d); T+=/../../real; rm -rf "$T"',
+    'T=$(mktemp -d); unset T; rm -rf "$T"',
+    'T=$(mktemp -d); readarray T < x; rm -rf "$T"',
+    'T=$(mktemp -d); read -a T; rm -rf "$T"',
+    'REPLY=$(mktemp -d); read; rm -rf "$REPLY"',
+    'MAPFILE=$(mktemp -d); mapfile < x; rm -rf "$MAPFILE"',
+    'T=$(mktemp -d); T[0]+=/../../real; rm -rf "$T"',
+    'T=$(mktemp -d); let "T=1"; rm -rf "$T"',
+    'T=$(mktemp -d); (( T += 1 )); rm -rf "$T"',
+    'T=$(mktemp -d); echo "$((T=1))"; rm -rf "$T"',
+    'T=$(mktemp -d); declare -n r=T; r=/c/real; rm -rf "$T"',
+    'T=$(mktemp -d) && U="$T" && read U && rm -rf "$U"',
+    'T=$(mktemp -d) && cd "$T" && read PWD && rm -rf "$PWD"',
+    ...['declare', 'typeset', 'local', 'export', 'readonly'].map((name) => 'T=$(mktemp -d); ' + name + ' T; rm -rf "$T"'),
+  ]) assert.equal(decision(command), 'deny', command);
+  for (const command of [
+    'T=$(mktemp -d) && rm -rf "$T"',
+    'T=$(mktemp -d); echo hi > "$T/a"; rm -rf "$T"',
+    'd=$(mktemp -d); stage_kit "$d/k" && ls "$d/k"; rm -rf "$d"',
+    'T=$(mktemp -d); read U; rm -rf "$T"',
+    'T=$(mktemp -d); echo T+=x; rm -rf "$T"',
+    'REPLY=$(mktemp -d); read -a U; rm -rf "$REPLY"',
+    'T=/tmp/a; read T; rm -rf "$T"',
+    'T=$(mktemp -d); let "U=1"; rm -rf "$T"',
+    'T=$(mktemp -d); echo "$((T+1))"; rm -rf "$T"',
+  ]) assert.equal(decision(command), 'none', command);
+});
+
+test('mktemp cannot be inferred after Bash lookup-table or dynamic nameref changes', () => {
+  for (const command of [
+    'BASH_CMDS[mktemp]=/c/evil/x; T=$(mktemp -d) && rm -rf "$T"',
+    'BASH_ALIASES[mktemp]=echo; T=$(mktemp -d) && rm -rf "$T"',
+    'X=TMP; declare -n r=${X}DIR; r=/c/x; T=$(mktemp -d) && rm -rf "$T/../sibling"',
+  ]) assert.equal(decision(command), 'deny', command);
+  assert.equal(decision('T=$(mktemp -d) && rm -rf "$T"'), 'none');
 });
 
 test('a mktemp result a loop pass sets may also be empty at the next pass', () => {

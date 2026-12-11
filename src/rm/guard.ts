@@ -92,9 +92,10 @@ export function stripHeredocs(text: string): string {
   return out.join('\n');
 }
 
-function tokenize(text: string): Token[] {
+function tokenize(text: string, arithmetic: string[]): Token[] {
   const tokens: Token[] = [];
   let i = 0;
+  let arithmeticEnd = 0;
   let word = null as Word | null;
   let skipNextWord = false;
   const start = (): Word => (word ??= { value: '', dynamic: false, glob: false, tilde: false, brace: false, literal: false });
@@ -118,7 +119,13 @@ function tokenize(text: string): Token[] {
     const was = w.dynamic;
     const mark = quoted ? QUOTED : '';
     w.dynamic = true;
-    if (text[i + 1] === '(') { w.value += `${mark}$`; i++; w.value += readBalanced('(', ')'); return; }
+    if (text[i + 1] === '(') {
+      i++;
+      const expression = readBalanced('(', ')');
+      if (expression.startsWith('((')) arithmetic.push(expression);
+      w.value += mark + '$' + expression;
+      return;
+    }
     if (text[i + 1] === '{') { w.value += `${mark}$`; i++; w.value += readBalanced('{', '}'); return; }
     const m = /^\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])/.exec(text.slice(i));
     if (m) { w.value += mark + m[0]; i += m[0].length; return; }
@@ -193,6 +200,12 @@ function tokenize(text: string): Token[] {
     }
     // `;&>file` is a `;` and then a redirection, not the case terminator `;&`.
     const op = OPERATORS.find((o) => text.startsWith(o, i) && !(o.startsWith(';') && o.endsWith('&') && text[i + o.length] === '>'));
+    if (op === '(' && text[i + 1] === '(' && i >= arithmeticEnd) {
+      const start = i;
+      arithmetic.push(readBalanced('(', ')'));
+      arithmeticEnd = i;
+      i = start;
+    }
     if (op) { finish(); tokens.push({ type: 'op', value: op }); i += op.length; continue; }
     const w = start();
     if (c === '~' && w.value === '') w.tilde = true;
@@ -270,7 +283,7 @@ function expandAll(word: Expandable, vars: Vars, ifs: boolean | null): Values {
 // GNU mktemp reads TMPDIR, and a function, alias, PATH change or hashed path may run another program as mktemp.
 function mktempDir(command: string, commands: Command[], env: Record<string, string | undefined>, home: string, tmpdirs: string[]): string | null {
   const text = command.replace(/['"\\]/g, '');
-  if (/\bTMPDIR\b|\bPATH\b|\bhash\b|\benable\b/.test(text)) return null;
+  if (/\b(?:TMPDIR|PATH|hash|enable|BASH_CMDS|BASH_ALIASES)\b/.test(text)) return null;
   if (/\bmktemp\s*\(\s*\)|\bfunction\s+mktemp\b|\bmktemp\s*=/.test(text)) return null;
   if (setsBuiltName(commands) || !tmpdirs.length) return null;
   if (env.TMPDIR === undefined) return tmpdirs[0];
@@ -300,10 +313,9 @@ function mktempValue(word: Word, rawValue: string, dir: string | null): Values |
   return dir === null ? null : [win.join(dir, MKTEMP_NAME)];
 }
 
-function assignValues(word: Word, vars: Vars, home: string, mktemp: string | null): Values {
+function assignValues(word: Word, vars: Vars, home: string, made: Values | undefined): Values {
   const name = ASSIGNMENT.exec(word.value)![1];
   const raw = word.value.slice(name.length + 1);
-  const made = mktempValue(word, raw, mktemp);
   if (made !== undefined) return made;
   const values = expandAll({ value: raw, dynamic: word.dynamic, literal: word.literal }, vars, null);
   return values && union(values.map((v) => (/^~(?:[\\/]|$)/.test(v) ? home + v.slice(1) : v)));
@@ -407,6 +419,7 @@ function locateAll(target: WordToken, values: string[], ctx: Ctx): Classified {
 }
 
 function locate(target: WordToken, value: string, ctx: Ctx): Candidate[] | { unresolvable: string } {
+  if (misplacedMktemp(value, ctx.tmpdirs)) return { unresolvable: `a path built by prefixing a mktemp result (${plain(target.value)})` };
   let w: Word = { ...target, value, dynamic: false };
   let pattern: string | null = null;
   if (target.glob) {
@@ -423,13 +436,20 @@ function locate(target: WordToken, value: string, ctx: Ctx): Candidate[] | { unr
   return ctx.cwds.map((cwd) => ({ path: at(cwd).path!, pattern }));
 }
 
-function cdValues(arg: WordToken | undefined, name: string, ctx: Ctx): Values {
-  if (name === 'popd') return null;
+function misplacedMktemp(value: string, tmpdirs: string[]): boolean {
+  return value.includes(MKTEMP_NAME) && !tmpdirs.some((dir) => {
+    const prefix = dir.toLowerCase().replace(/[\\/]+$/, '') + '\\';
+    return value.replace(/\//g, '\\').toLowerCase().startsWith(prefix);
+  });
+}
+
+function cdValues(arg: WordToken | undefined, name: string, ctx: Ctx, values: Values): Values {
+  if (name === 'popd' || (name === 'pushd' && !arg)) return null;
   if (!arg) return [ctx.home];
-  const values = expandAll(arg, ctx.vars, ctx.ifs);
   if (values === null || values.includes('-')) return null;
   const out: string[] = [];
   for (const value of values) {
+    if (misplacedMktemp(value, ctx.tmpdirs)) return null;
     const at = (cwd: string | null) => toWindowsPath({ ...arg, value }, cwd, ctx.home, ctx.tmpdirs[0]);
     const resolved = at(null);
     if (resolved.path) out.push(resolved.path);
@@ -586,6 +606,83 @@ function setsBuiltName(commands: Command[]): boolean {
   return false;
 }
 
+function unsupportedWrites(commands: Command[], arithmetic: string[]): { names: Set<string>; changesMktemp: boolean } {
+  const names = new Set<string>();
+  let changesMktemp = false;
+  const add = (value: string) => {
+    const name = /^([A-Za-z_]\w*)(?:\[.*\])?$/.exec(value)?.[1];
+    if (name !== undefined) names.add(name);
+  };
+  const addArithmetic = (expression: string) => {
+    const writes = /(?:\b([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:[+\-]{2}|(?:<<|>>|[+\-*/%&^|])?=(?!=))|(?:\+\+|--)\s*([A-Za-z_]\w*))/g;
+    for (const match of expression.matchAll(writes)) names.add(match[1] ?? match[2]);
+  };
+  const compoundAssignment = /^([A-Za-z_]\w*)(?:\[[^\]]*\]\+?|\+)=/;
+  for (const expression of arithmetic) addArithmetic(expression);
+  for (const { words } of commands) {
+    const command = stripPrefixes(words);
+    for (const word of command) {
+      const changed = compoundAssignment.exec(word.value);
+      if (changed) names.add(changed[1]);
+      else if (!ASSIGNMENT.test(word.value)) break;
+    }
+    const [head, ...rest] = command;
+    if (!head) continue;
+    const name = commandName(head);
+    const args = rest.map((w) => plain(w.value));
+    if (name === 'let') {
+      args.forEach(addArithmetic);
+    } else if (name !== null && NAME_READERS.has(name)) {
+      const valueOptions = name === 'read' ? 'adinNptu' : 'cCnOsu';
+      let i = 0;
+      let array = false;
+      while (i < args.length && args[i].startsWith('-')) {
+        const option = args[i++];
+        if (option === '--') break;
+        const takingValue = [...option.slice(1)].findIndex((flag) => valueOptions.includes(flag));
+        if (takingValue < 0) continue;
+        const value = option.slice(takingValue + 2) || args[i++] || '';
+        if (name === 'read' && option[takingValue + 1] === 'a') {
+          array = true;
+          add(value);
+        }
+      }
+      if (!array && i >= args.length) add(name === 'read' ? 'REPLY' : 'MAPFILE');
+      else args.slice(i).forEach(add);
+    } else if (name === 'printf') {
+      if (args[0] === '-v') add(args[1] ?? '');
+      else if (args[0]?.startsWith('-v')) add(args[0].slice(2));
+    } else if (name !== null && (DECLARERS.has(name) || name === 'unset')) {
+      let i = 0;
+      let nameref = false;
+      let functions = false;
+      while (i < args.length && /^[+-][A-Za-z]+$/.test(args[i])) {
+        const flag = args[i++];
+        if (flag.startsWith('-') && flag.includes('n')) nameref = true;
+        if (flag.startsWith('-') && /[fF]/.test(flag)) functions = true;
+      }
+      if (args[i] === '--') i++;
+      for (const arg of args.slice(i)) {
+        if (functions) {
+          if ((name === 'export' || name === 'unset') && arg === 'mktemp') changesMktemp = true;
+          continue;
+        }
+        const changed = compoundAssignment.exec(arg);
+        if (changed && DECLARERS.has(name)) names.add(changed[1]);
+        const equal = arg.indexOf('=');
+        if (equal === -1) add(arg);
+        else if (nameref && (name === 'declare' || name === 'typeset' || name === 'local')) {
+          add(arg.slice(0, equal));
+          const target = arg.slice(equal + 1);
+          add(target);
+          if (/[$`]/.test(target)) changesMktemp = true;
+        }
+      }
+    }
+  }
+  return { names, changesMktemp };
+}
+
 // The steps from a loop's opener to its `done`: the commands each pass of the loop may run.
 function loopBody(steps: Step[], i: number, j: number): Step[] {
   const body: Step[] = [];
@@ -606,10 +703,12 @@ const sameValues = (a: Values | undefined, b: Values | undefined) => JSON.string
 export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skipped, noMktemp }: ReadCtx): ReadResult {
   const out = emptyRead();
   if (!/\b(?:rm|rmdir|xargs)\b/.test(command) && !SHELL_WORDS.test(command)) return out;
-  const commands = splitCommands(tokenize(stripHeredocs(command)));
+  const arithmetic: string[] = [];
+  const commands = splitCommands(tokenize(stripHeredocs(command), arithmetic));
   const vars: Vars = new Map(KNOWN_ENV.filter((n) => env[n]).map((n): [string, Values] => [n, [env[n] as string]]));
   const ctx: Ctx = { cwds: cwd === null ? null : [cwd], home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
-  const mktemp = noMktemp ? null : mktempDir(command, commands, env, home, tmpdirs);
+  const writes = unsupportedWrites(commands, arithmetic);
+  const mktemp = noMktemp || writes.changesMktemp ? null : mktempDir(command, commands, env, home, tmpdirs);
   ctx.vars.set('PWD', ctx.cwds);
   const frames: Frame[] = [];
   let element: Element = { before: new Map(), broken: false };
@@ -639,33 +738,40 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     if (mode === 'and') note(name, ctx.vars.has(name), ctx.vars.get(name) ?? null);
     ctx.vars.set(name, next);
   };
-  const setCwds = (next: Values, mode: Mode) => {
+  const withoutOverwrittenMktemp = (name: string, values: Values): Values =>
+    writes.names.has(name) && values?.some((v) => v.includes(MKTEMP_NAME)) ? null : values;
+  const setCwds = (next: Values, mode: Mode, hasFolderOperand: boolean) => {
+    const pwd = withoutOverwrittenMktemp('PWD', next);
     if (mode === 'maybe') {
       ctx.cwds = union(ctx.cwds, next);
-      ctx.vars.set('PWD', union(valueOf('PWD'), next));
+      ctx.vars.set('PWD', union(valueOf('PWD'), pwd));
       return;
     }
-    note(CWD, true, ctx.cwds);
-    note('PWD', ctx.vars.has('PWD'), ctx.vars.get('PWD') ?? null);
+    const succeeds = mode === 'plain' && hasFolderOperand && next?.every((p) => !p.includes(MKTEMP_NAME) && (probe.isFolder ? probe.isFolder(p) : probe.exists(p)));
+    if (!succeeds) {
+      note(CWD, true, ctx.cwds);
+      note('PWD', ctx.vars.has('PWD'), ctx.vars.get('PWD') ?? null);
+    }
     ctx.cwds = next;
-    ctx.vars.set('PWD', next);
+    ctx.vars.set('PWD', pwd);
   };
-  const assignment = (w: WordToken): Values => (w.dynamic && inFunction() ? null : assignValues(w, ctx.vars, home, mktemp));
-  const madeByMktemp = (w: WordToken) => mktempValue(w, w.value.slice(ASSIGNMENT.exec(w.value)![1].length + 1), mktemp) != null;
+  const mktempAssignment = (w: WordToken, name: string) => mktempValue(w, w.value.slice(name.length + 1), writes.names.has(name) ? null : mktemp);
+  const assignment = (w: WordToken, name: string, made: Values | undefined): Values =>
+    w.dynamic && inFunction() ? null : withoutOverwrittenMktemp(name, assignValues(w, ctx.vars, home, made));
   // A failed mktemp still assigns, an empty value. Alone in its command it sets the exit status, so what follows it by
   // && sees the new name only; elsewhere the status is another command's.
   const assignAll = (assigned: WordToken[], mode: Mode, alone: boolean) => {
     for (const w of assigned) {
       if (!ASSIGNMENT.test(w.value)) continue;
       const name = ASSIGNMENT.exec(w.value)![1];
-      const values = assignment(w);
-      if (!madeByMktemp(w)) { setVar(name, values, mode); continue; }
+      const made = mktempAssignment(w, name);
+      const values = assignment(w, name, made);
+      if (made == null) { setVar(name, values, mode); continue; }
       if (!alone || mode === 'maybe') { setVar(name, union([''], values), mode); continue; }
-      const prior = ctx.vars.has(name) ? ctx.vars.get(name)! : null;
       setVar(name, values, mode);
       const b = element.before.get(name);
       if (b) b.values = union(b.values, ['']);
-      else element.before.set(name, { had: true, values: prior === null ? [''] : union(prior, ['']) });
+      else element.before.set(name, { had: true, values: [''] });
     }
   };
   const single = (values: Values) => (values?.length === 1 ? values[0] : null);
@@ -681,8 +787,8 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     const changed = new Set<string>();
     const found: [string, WordToken][] = [];
     const cds: { arg: WordToken | undefined; name: string }[] = [];
-    // A ( ) subshell's changes never reach the next pass, so they are not counted.
     const headers: string[] = [];
+    // A ( ) subshell's changes never reach the next pass, so they are not counted.
     let depth = 0;
     for (const step of body) {
       const inside = depth > 0;
@@ -706,19 +812,20 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     const add = (name: string, values: Values) => collected.set(name, [...(collected.get(name) ?? []), values]);
     for (const name of headers) add(name, null);
     for (const [name, w] of found) {
-      const values = reads(w) ? null : assignment(w);
-      add(name, madeByMktemp(w) ? union([''], values) : values);
+      const made = mktempAssignment(w, name);
+      const values = reads(w) ? null : assignment(w, name, made);
+      add(name, made != null ? union([''], values) : values);
     }
     const folders: Values[] = cds.map(({ arg, name }) => {
       if (name === 'popd' || (name === 'pushd' && !arg)) return null;
       if (!arg) return [home];
       if (reads(arg) || (arg.dynamic && inFunction())) return null;
       const values = expandAll(arg, ctx.vars, ctx.ifs);
-      if (values === null || values.includes('-')) return null;
+      if (values === null || values.some((v) => v === '-' || misplacedMktemp(v, tmpdirs))) return null;
       const paths = values.map((value) => toWindowsPath({ ...arg, value }, null, home, tmpdirs[0]).path);
       return paths.every((p) => p !== undefined) ? union(paths as string[]) : null;
     });
-    for (const f of folders) add('PWD', f);
+    for (const f of folders) add('PWD', withoutOverwrittenMktemp('PWD', f));
     const entry = snapshot();
     for (const [name, values] of collected) entry.vars.set(name, union(ctx.vars.has(name) ? ctx.vars.get(name)! : [''], ...values));
     if (cds.length) entry.cwds = union(ctx.cwds, ...folders);
@@ -731,14 +838,11 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     if (frame.kind === 'subshell') restore(frame.start);
     else if (frame.kind === 'if') restore(merge([...frame.ends, now, ...(frame.hasElse ? [] : [frame.pre ?? now])]));
     else if (frame.kind === 'case') restore(merge([...frame.ends, now, frame.start]));
-    // A group always runs where it stands; one that is a function body may never run. A group after && or || is
-    // handled below as the operand it is.
-    else if (frame.kind === 'group') restore(frame.fn ? merge([frame.start, now]) : now);
-    else restore(merge([frame.entry, now]));
+    else if (frame.kind === 'loop') restore(merge([frame.entry, now]));
     element = frame.outer;
     if (frame.kind === 'subshell') return;
-    if (frame.mode === 'maybe') restore(merge([frame.start, snapshot()]));
-    else if (frame.mode === 'and') {
+    if (frame.fn || frame.mode === 'maybe') restore(merge([frame.start, snapshot()]));
+    if (frame.mode === 'and') {
       for (const name of new Set([...frame.start.vars.keys(), ...ctx.vars.keys()])) {
         if (frame.start.vars.has(name) !== ctx.vars.has(name) || !sameValues(frame.start.vars.get(name), ctx.vars.get(name))) {
           // A block after && may not run at all, so a name it gave a first value may still be empty.
@@ -793,17 +897,21 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
       if (name !== null && DECLARERS.has(name)) {
         assignAll(rest.slice(1), mode, false);
       } else if (name === 'cd' || name === 'pushd' || name === 'popd') {
-        setCwds(rest[1]?.dynamic && inFunction() ? null : cdValues(rest[1], name, ctx), mode);
+        const arg = rest[1];
+        const values = arg && !(arg.dynamic && inFunction()) ? expandAll(arg, ctx.vars, ctx.ifs) : null;
+        const hasFolderOperand = rest.length === 2 && !arg.glob && !arg.brace &&
+          values?.every((v) => v !== '' && !v.startsWith('-') && !v.includes(MKTEMP_NAME)) === true;
+        setCwds(cdValues(arg, name, ctx, values), mode, hasFolderOperand);
       } else if (name === 'xargs') {
         if (rest.slice(1).some((t) => { const n = commandName(t); return n === 'rm' || n === 'rmdir'; })) return deny('xargs feeding rm');
         if (rest.slice(1).some((t) => SHELLS.has(commandName(t) ?? '')) && DELETE_WORDS.test(rest.slice(1).map((t) => plain(t.value)).join(' '))) return deny('xargs feeding a shell that deletes');
       } else if (name !== null && SHELLS.has(name)) {
         // A shell reads < and > in the placeholder as redirections, and cmd expands %CD% before it does.
         // The inner script is read alone, so it cannot see this command change TMPDIR or PATH or define mktemp.
-        const unmade = (v: string | null) => (v?.includes(MKTEMP_NAME) || (mktemp === null && v !== null && /\bmktemp\b/.test(v)) ? null : v);
+        const unmade = (v: string | null) => (v?.includes(MKTEMP_NAME) ? null : v);
         const args = rest.slice(1).map((t) => (t.brace ? null : unmade(single(expandAll(t, ctx.vars, ctx.ifs)))));
         const shellCwd = ctx.cwds?.some((c) => c.includes(MKTEMP_NAME)) ? null : single(ctx.cwds);
-        out.shells.push({ name, args: NATIVE_SHELLS.has(name) ? args.map((a) => nativeArg(a, tmpdirs[0])) : args, cwd: shellCwd, raw: rest.map((t) => plain(t.value)).join(' '), ...(piped || here ? { piped: true } : {}) });
+        out.shells.push({ name, args: NATIVE_SHELLS.has(name) ? args.map((a) => nativeArg(a, tmpdirs[0])) : args, cwd: shellCwd, raw: rest.map((t) => plain(t.value)).join(' '), ...(piped || here ? { piped: true } : {}), ...(mktemp === null ? { noMktemp: true } : {}) });
       } else if (name === 'rm' || name === 'rmdir') {
         let options = true;
         for (const t of rest.slice(1)) {
@@ -819,16 +927,26 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     if (step.pattern || after === null) { next = 'plain'; continue; }
     if (after === '&&') { next = element.broken ? 'maybe' : 'and'; continue; }
     if (after === '||') { settle(true); element.broken = true; next = 'maybe'; continue; }
+    if (PIPES.has(after)) { next = element.broken ? 'maybe' : 'and'; continue; }
+    if (after === '(') {
+      if (step.opens) {
+        open({ ...opened(mode, step.func === 'subshell'), kind: 'subshell' });
+        next = 'plain';
+      }
+      continue;
+    }
+    const top = frames[frames.length - 1];
+    if (after === ')') {
+      if (step.closes && top?.kind === 'subshell') close(top);
+      continue;
+    }
     settle(false);
     element.broken = false;
     next = 'plain';
-    const top = frames[frames.length - 1];
     if (ARM_ENDS.has(after) && top?.kind === 'case') {
       top.ends.push(snapshot());
       restore(after === ';;' ? top.start : merge([top.start, snapshot()]));
     }
-    if (step.opens) open({ ...opened(mode, step.func === 'subshell'), kind: 'subshell' });
-    else if (step.closes && top?.kind === 'subshell') close(top);
   }
   return out;
 }

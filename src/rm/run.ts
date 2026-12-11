@@ -51,16 +51,17 @@ type Judged = { items: JudgedTarget[]; calls: Record<string, unknown>[] };
 async function judgeTargets(targets: RmTarget[], input: HookInput, command: string, key: string, keys: string[], config: Config, deps: RmHookDeps, elapsed: () => number): Promise<Judged | null> {
   if (targets.length === 0 || targets.length > MAX_JEV_TARGETS || targets.some((t) => t.path === null)) return null;
   if (typeof input.transcript_path !== 'string') return null;
-  // The facts budget runs on deps.now, which tests fix in the past; the log reader checks Date.now, so hand it what is left.
+  // The facts budget runs on deps.now, which tests fix in the past; the readers check Date.now, so hand them what is left.
+  const deadline = Date.now() + FACTS_BUDGET_MS - elapsed();
   const session = readSessionLog(input.transcript_path, {
     agentId: typeof input.agent_id === 'string' ? input.agent_id : null,
-    deadline: Date.now() + FACTS_BUDGET_MS - elapsed(),
+    deadline,
   });
   if (!session) return null;
   const found: { target: RmTarget; facts: TargetFacts; kind: Candidate }[] = [];
   for (const target of targets) {
     if (elapsed() > FACTS_BUDGET_MS) return null;
-    const facts = gatherFacts(target.path as string, session, deps.facts ?? realFactProbe, config.rm.maxDirFiles);
+    const facts = gatherFacts(target.path as string, session, deps.facts ?? realFactProbe, config.rm.maxDirFiles, deadline);
     const kind = facts ? candidateKind(facts, session.startedAt) : null;
     if (!facts || !kind) return null;
     found.push({ target, facts, kind });
