@@ -425,6 +425,15 @@ test('a plain cd or pushd with one existing folder argument succeeds', () => {
   assert.equal(decision('T=$(mktemp -d) && { cd "$T"; rm -rf out; }'), 'ask');
 });
 
+test('with CDPATH set, a cd to a bare relative name may land anywhere', () => {
+  assert.equal(decision('cd w; rm -rf src', { cwd: TMP }), 'none');
+  assert.equal(decision('cd w; rm -rf src', { cwd: TMP, env: { CDPATH: '/c/real' } }), 'deny');
+  assert.equal(decision('CDPATH=/c/real; cd w; rm -rf src', { cwd: TMP }), 'deny');
+  assert.equal(decision('cd ./w; rm -rf src', { cwd: TMP, env: { CDPATH: '/c/real' } }), 'none');
+  assert.equal(decision('cd ../Temp/w; rm -rf src', { cwd: TMP, env: { CDPATH: '/c/real' } }), 'none');
+  assert.equal(decision('cd /tmp/w; rm -rf src', { env: { CDPATH: '/c/real' } }), 'none');
+});
+
 test('pipelines, subshells and function definitions keep the enclosing && chain open', () => {
   const missing = { exists: (p: string) => p !== TMP + '\\w' && p !== 'C:\\real' };
   for (const command of [

@@ -76,7 +76,8 @@ export type DecideInput = {
   env?: Record<string, string | undefined>;
   probe: Probe;
 };
-type Ctx = { cwds: Values; home: string; tmpdirs: string[]; probe: Probe; skipped?: Skipped[]; vars: Vars; ifs: boolean };
+// cdpath: CDPATH is set or named, so a cd to a bare relative name may go to a folder under one of its entries.
+type Ctx = { cwds: Values; home: string; tmpdirs: string[]; probe: Probe; skipped?: Skipped[]; vars: Vars; ifs: boolean; cdpath: boolean };
 
 export function stripHeredocs(text: string): string {
   const out: string[] = [];
@@ -462,7 +463,7 @@ function cdValues(arg: WordToken | undefined, name: string, ctx: Ctx, values: Va
     const at = (cwd: string | null) => toWindowsPath({ ...arg, value }, cwd, ctx.home, ctx.tmpdirs[0]);
     const resolved = at(null);
     if (resolved.path) out.push(resolved.path);
-    else if (resolved.unknown || ctx.cwds === null) return null;
+    else if (resolved.unknown || ctx.cwds === null || (ctx.cdpath && !/^\.\.?(?:[\\/]|$)/.test(value))) return null;
     else for (const cwd of ctx.cwds) out.push(at(cwd).path!);
   }
   return union(out);
@@ -739,7 +740,7 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
   const arithmetic: string[] = [];
   const commands = splitCommands(tokenize(stripHeredocs(command), arithmetic));
   const vars: Vars = new Map(KNOWN_ENV.filter((n) => env[n]).map((n): [string, Values] => [n, [env[n] as string]]));
-  const ctx: Ctx = { cwds: cwd === null ? null : [cwd], home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
+  const ctx: Ctx = { cwds: cwd === null ? null : [cwd], home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands), cdpath: Boolean(env.CDPATH) || /\bCDPATH\b/.test(command) };
   const writes = unsupportedWrites(commands, arithmetic);
   const mktemp = noMktemp || writes.changesMktemp ? null : mktempDir(command, commands, env, home, tmpdirs);
   ctx.vars.set('PWD', ctx.cwds);

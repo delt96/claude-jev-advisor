@@ -555,8 +555,9 @@ export function cpMade(args: (string | null)[]): (string | null)[] {
   if (folder !== null) return noFolder || folder === '' ? [] : operands.map((source) => insideFolder(source, folder as string)).filter((p) => p !== null);
   if (operands.length < 2) return [];
   const destination = operands[operands.length - 1];
+  if (noFolder) return operands.length === 2 ? [destination.replace(/(?<=[^\\/])[\\/]+$/, '')] : [];
   const intoFolder = operands.length > 2 || /[\\/]$/.test(destination);
-  if (!intoFolder) return noFolder ? [destination] : [];
+  if (!intoFolder) return [];
   return operands.slice(0, -1).map((source) => insideFolder(source, destination)).filter((p) => p !== null);
 }
 

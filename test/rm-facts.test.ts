@@ -366,6 +366,9 @@ test('cp makes a path when its operands and options identify the destination; mv
   assert.equal(t('cp src/probe.txt out', 'out'), false);
   assert.equal(t('cp src/probe.txt out', 'out\\probe.txt'), false);
   assert.equal(t('cp -T src out', 'out'), true);
+  assert.equal(t('cp -T src out/', 'out'), true);
+  assert.equal(t('cp -T src out/', 'out\\src'), false);
+  assert.equal(t('cp -T a b out/', 'out\\a'), false);
   assert.equal(t('cp --no-target-directory src out', 'out'), true);
   assert.equal(t('cp a.txt b.txt', 'b.txt'), false);
   assert.equal(t('cp -r src dst', 'dst'), false);
