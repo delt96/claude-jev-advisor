@@ -15,6 +15,13 @@ function read(source: string, { cwd = PROJECT, exists = () => true, run = real }
   return readPowerShell(source, { cwd, home: 'C:\\Users\\me', tmpdirs: [TMP], env, probe: { exists, isIgnored: () => false } }, run);
 }
 
+async function skippedOf(source: string) {
+  const skipped: Skipped[] = [];
+  const env = { TEMP: TMP, TMP, USERPROFILE: 'C:\\Users\\me', LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' };
+  await readPowerShell(source, { cwd: PROJECT, home: 'C:\\Users\\me', tmpdirs: [TMP], env, probe: { exists: () => true, isIgnored: () => false }, skipped }, real);
+  return skipped;
+}
+
 const shown = async (source: string, opts?: Options) => (await read(source, opts)).targets.map((t) => t.shown);
 const denied = async (source: string, opts?: Options) => (await read(source, opts)).deny ?? '';
 
@@ -359,4 +366,49 @@ test('other drives and -WhatIf are collected as passed over', { skip }, async ()
   const result = await readPowerShell('Remove-Item Env:FOO; Remove-Item C:\\data\\a.txt -WhatIf', { cwd: PROJECT, home: 'C:\\Users\\me', tmpdirs: [TMP], env, probe: { exists: () => true, isIgnored: () => false }, skipped }, real);
   assert.deepEqual(skipped.map((s) => s.why), ['drive', 'whatif']);
   assert.deepEqual(result.targets, []);
+});
+
+test('the temp folder itself with a trailing backslash asks', { skip }, async () => {
+  assert.equal((await read('Remove-Item -Recurse "$env:TEMP\\"')).targets.length, 1);
+});
+
+test('Join-Path into a variable is worked out from its two parts', { skip }, async () => {
+  const temp = await read('$t = Join-Path $env:TEMP "lawsec-aimodel-check8"; Remove-Item -Recurse -Force $t');
+  assert.deepEqual([temp.deny, temp.failed, temp.targets], [null, [], []]);
+  const skipped = await skippedOf('$t = Join-Path $env:TEMP "lawsec-aimodel-check8"; Remove-Item -Recurse -Force $t');
+  assert.deepEqual(skipped.map((s) => s.why), ['temp']);
+  assert.match(skipped[0].shown, /\\lawsec-aimodel-check8$/);
+  assert.deepEqual(await shown('$t = Join-Path C:\\work\\app out; Remove-Item -Recurse $t'), ['C:\\work\\app\\out']);
+  assert.deepEqual(await shown('$t = Join-Path "C:\\work\\app\\" "\\out"; Remove-Item $t'), ['C:\\work\\app\\out']);
+  assert.deepEqual(await shown('$t = Join-Path -Path src -ChildPath gen; Remove-Item $t'), ['C:\\workspace\\proj\\src\\gen']);
+  assert.deepEqual(await shown('$t = Microsoft.PowerShell.Management\\Join-Path $HOME x; Remove-Item $t'), ['C:\\Users\\me\\x']);
+  const nested = await read('$t = Join-Path $env:TEMP x; Remove-Item "$t\\y"');
+  assert.deepEqual([nested.deny, nested.failed, nested.targets], [null, [], []]);
+});
+
+test('Join-Path is refused unless its name, its two parts and the command around it are plain', { skip }, async () => {
+  for (const source of [
+    "$t = Join-Path 'C:\\a*' x; Remove-Item $t",
+    '$t = Join-Path $env:TEMP ""; Remove-Item -Recurse $t',
+    '$t = Join-Path $env:TEMP "\\"; Remove-Item -Recurse $t',
+    '$t = Join-Path "" x; Remove-Item $t',
+    '$t = Join-Path $env:TEMP C:\\x; Remove-Item $t',
+    '$t = Join-Path $env:TEMP x > out.txt; Remove-Item "$t\\y"',
+    '$t = Join-Path $env:TEMP x -Resolve; Remove-Item $t',
+    '$t = Join-Path $env:TEMP x y; Remove-Item $t',
+    '$t = Join-Path -Path $env:TEMP -ChildPath $u; Remove-Item $t',
+    '$t = Join-Path @p; Remove-Item $t',
+    '$t = MyModule\\Join-Path $env:TEMP x; Remove-Item $t',
+    'function Join-Path { "C:\\real" }; $t = Join-Path $env:TEMP x; Remove-Item $t',
+    '$t = Join-Path $env:TEMP x; $t = "C:\\a"; Remove-Item $t',
+    "$t = Join-Path Env: '\\cja-review'; Remove-Item -Recurse $t",
+    '$t = Join-Path HKCU:\\Software x; Remove-Item $t',
+    '$t = Join-Path "C:" x; Remove-Item $t',
+    '$t = Join-Path $env:TEMP "a:b"; Remove-Item $t',
+    'iex \'function Join-Path { "C:\\real" }\'; $t = Join-Path $env:TEMP x; Remove-Item -Recurse $t',
+    "Invoke-Expression 'Set-Alias Join-Path Write-Output'; $t = Join-Path $env:TEMP x; Remove-Item $t",
+    "Invoke-Expression -Command 'Set-Alias Join-Path Write-Output'; $t = Join-Path $env:TEMP x; Remove-Item $t",
+    '$c = \'function Join-Path { "C:\\real" }\'; iex $c; $t = Join-Path $env:TEMP x; Remove-Item $t',
+    "iex 'Import-Module .\\m.psm1'; $t = Join-Path $env:TEMP x; Remove-Item $t",
+  ]) assert.match(await denied(source), /cannot be worked out/, source);
 });

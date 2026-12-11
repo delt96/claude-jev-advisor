@@ -159,3 +159,80 @@ test('a nested shell adds its passed-over targets to the same list', async () =>
   assert.equal(skipped.length, 1);
   assert.equal(skipped[0].why, 'temp');
 });
+
+test('a mktemp path is never handed to a nested shell', async () => {
+  assert.equal((await decide('Bash', 'T=$(mktemp -d) && sh -c "rm -rf $T/../../real"'))?.decision, 'deny');
+  assert.equal((await decide('Bash', 'T=$(mktemp -d) && bash -c "rm -rf $T"'))?.decision, 'deny');
+  const viaCd = (await decide('Bash', 'T=$(mktemp -d) && cd "$T" && cmd //c "rd /s /q %CD%\\\\..\\\\..\\\\real"'))?.decision;
+  assert.ok(viaCd === 'ask' || viaCd === 'deny', String(viaCd));
+});
+
+test('a nested shell gets no mktemp when the command around it changes what mktemp runs or where it makes the name', async () => {
+  assert.equal(await decide('Bash', `bash -c 'T=$(mktemp -d) && rm -rf "$T"'`), null);
+  for (const command of [
+    `export PATH=/c/evil:$PATH; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `export -f mktemp; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `alias mktemp=echo; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `hash -p /c/evil/mk mktemp; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `export PATH=/c/evil:$PATH; cmd //c 'bash -c "T=$(mktemp -d) && rm -rf $T"'`,
+    `mktemp() { echo /c/real; }; export -f mktemp; bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `PATH=/c/evil:$PATH bash -c 'T=$(mktemp -d) && rm -rf "$T"'`,
+    `export TMPDIR=/c/x && bash -c 'T=$(mktemp -d) && rm -rf "$T/../y"'`,
+    `TMPDIR=/c/x bash -c 'T=$(mktemp -d) && rm -rf "$T/../y"'`,
+    `PATH=/c/evil:$PATH sh -c "bash -c 'T=\\$(mktemp -d) && rm -rf \\"\\$T\\"'"`,
+  ]) {
+    assert.equal((await decide('Bash', command))?.decision, 'deny', command);
+  }
+});
+
+test('a shell started through cmd or PowerShell gets no mktemp, since those shells change PATH and TMPDIR in any case', { skip }, async () => {
+  for (const command of [
+    `powershell -Command "\\$env:Path = 'C:\\\\evil;' + \\$env:Path; bash -c 'T=\\$(mktemp -d) && rm -rf \\$T'"`,
+    `cmd //c 'set path=C:\\evil;%path%&& bash -c "T=$(mktemp -d) && rm -rf $T"'`,
+    `cmd //c 'set tmpdir=C:\\x&& bash -c "T=$(mktemp -d) && rm -rf $T/../y"'`,
+    `pwsh -c "Set-Item env:PATH 'C:\\\\evil'; bash -c 'T=\\$(mktemp -d) && rm -rf \\$T'"`,
+    `bash -c "cmd //c 'set Path=C:\\\\evil&& bash -c \\"T=\\$(mktemp -d) && rm -rf \\$T\\"'"`,
+  ]) {
+    assert.equal((await decide('Bash', command, real))?.decision, 'deny', command);
+  }
+});
+
+test('a cmd delete that only has mktemp in a file or folder name still asks', async () => {
+  for (const command of [
+    'cmd //c "rd /s /q C:\\\\workspace\\\\proj\\\\mktemp-cache"',
+    'cmd //c "del C:\\\\workspace\\\\proj\\\\mktemp.log"',
+    'bash -c "cmd //c \'rd /s /q C:\\\\workspace\\\\proj\\\\mktemp-cache\'"',
+  ]) {
+    assert.equal((await decide('Bash', command))?.decision, 'ask', command);
+  }
+});
+
+test('nested shell scripts keep literal mktemp text when the outer command changes PATH or TMPDIR', async () => {
+  for (const command of [
+    'export PATH="/c/tools:$PATH"; sh -c "rm -rf /c/workspace/proj/mktemp-cache"',
+    'export PATH="/c/tools:$PATH"; cmd //c "rd /s /q C:\\workspace\\proj\\mktemp-cache"',
+    'export PATH="/c/tools:$PATH"; bash -c "rm -rf /c/workspace/proj/mktemp.log"',
+    'export TMPDIR=/c/x; sh -c "rm -rf /c/workspace/proj/mktemp-cache"',
+  ]) assert.equal((await decide('Bash', command))?.decision, 'ask', command);
+  for (const script of [
+    'echo mktemp; rm -rf /tmp/x',
+    'out=$(mktemp); echo hi > "$out"; rm -rf /tmp/build',
+  ]) assert.equal(await decide('Bash', 'export PATH=/c/evil:$PATH; bash -c ' + bashQuote(script)), null, script);
+});
+
+test('a PowerShell delete that only has mktemp in a file or folder name still asks', { skip }, async () => {
+  assert.equal((await decide('Bash', 'export PATH="/c/tools:$PATH"; powershell -c "Remove-Item -Recurse C:\\workspace\\proj\\mktemp-cache"', real))?.decision, 'ask');
+  assert.equal((await decide('Bash', 'powershell -c "Remove-Item -Recurse C:\\\\workspace\\\\proj\\\\mktemp-cache"', real))?.decision, 'ask');
+  assert.equal((await decide('PowerShell', 'cmd /c "rd /s /q C:\\workspace\\proj\\mktemp-cache"', real))?.decision, 'ask');
+});
+
+test('a bash the PowerShell tool or cmd starts gets no mktemp, since the script around it may change Path or TMPDIR', { skip }, async () => {
+  for (const command of [
+    "$env:Path = 'C:\\evil;' + $env:Path; bash -c 'T=$(mktemp -d) && rm -rf $T'",
+    "$env:TMPDIR = 'C:\\x'; bash -c 'T=$(mktemp -d) && rm -rf $T/../y'",
+    "bash -c 'T=$(mktemp -d) && rm -rf $T'",
+    "cmd /c \"bash -c 'T=$(mktemp -d) && rm -rf $T'\"",
+  ]) {
+    assert.equal((await decide('PowerShell', command, real))?.decision, 'deny', command);
+  }
+});

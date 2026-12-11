@@ -17,7 +17,7 @@ const SCRIPT_FILE = /[\\/][^\\/]+\.(?:ps1|bat|cmd)$/i;
 export type PowerShellRunner = (source: string) => Promise<string | null>;
 
 type Part = { const: string } | { variable: string };
-type Value = Part | { expand: Part[]; text: string } | { array: Value[] } | { dynamic: string };
+type Value = Part | { expand: Part[]; text: string } | { array: Value[] } | { dynamic: string } | { join: [Value, Value] };
 type Item =
   | { kind: 'delete'; path: Value | null; literalPath: Value | null; literal: boolean; dotnet: boolean; whatIf: boolean; bindError: boolean; inPipeline: boolean; ordered: boolean }
   | { kind: 'call'; command: Value; ordered: boolean }
@@ -184,6 +184,24 @@ $runsScripts = @($root.FindAll({
   param($x)
   $x -is [System.Management.Automation.Language.CommandAst] -and ((([string]$x.InvocationOperator -ne 'Unknown') -and $null -eq (NameOf $x)) -or (NameOf $x) -match '\.(ps1|psm1)$')
 }, $true)).Count -gt 0
+# Code handed over as text (iex 'function Join-Path {...}') can define a function or alias the parser never sees.
+$evaluates = @($root.FindAll({
+  param($x)
+  $x -is [System.Management.Automation.Language.CommandAst] -and $dynamics -contains (NameOf $x)
+}, $true)).Count -gt 0
+
+function JoinOf($right) {
+  if (-not ($right -is [System.Management.Automation.Language.PipelineAst]) -or $right.PipelineElements.Count -ne 1) { return $null }
+  $c = $right.PipelineElements[0]
+  if (-not ($c -is [System.Management.Automation.Language.CommandAst])) { return $null }
+  $name = $c.GetCommandName()
+  if ($null -eq $name -or @('join-path', 'microsoft.powershell.management\join-path') -notcontains $name.ToLowerInvariant()) { return $null }
+  if ($redefines -or $runsScripts -or $evaluates -or $c.Redirections.Count -gt 0 -or $null -ne (SplatOf $c)) { return @{ dynamic = $right.Extent.Text } }
+  $binding = [System.Management.Automation.Language.StaticParameterBinder]::BindCommand($c, $true)
+  $keys = @($binding.BoundParameters.Keys)
+  if ($binding.BindingExceptions.Count -ne 0 -or $keys.Count -ne 2 -or $keys -notcontains 'Path' -or $keys -notcontains 'ChildPath') { return @{ dynamic = $right.Extent.Text } }
+  return @{ join = @((Value $binding.BoundParameters['Path'].Value), (Value $binding.BoundParameters['ChildPath'].Value)) }
+}
 
 function GetItemOf($pipeline) {
   if ($redefines -or $runsScripts) { return $null }
@@ -228,7 +246,8 @@ foreach ($a in $found) {
   if ($a -is [System.Management.Automation.Language.AssignmentStatementAst]) {
     $left = $a.Left
     if ($left -is [System.Management.Automation.Language.VariableExpressionAst] -and -not $left.Splatted -and ($left.VariablePath.IsUnqualified -or $left.VariablePath.IsDriveQualified) -and $a.Operator -eq 'Equals' -and (TopLevel $a)) {
-      $right = if ($a.Right -is [System.Management.Automation.Language.CommandExpressionAst]) { Value $a.Right.Expression } else { @{ dynamic = $a.Right.Extent.Text } }
+      $right = if ($a.Right -is [System.Management.Automation.Language.CommandExpressionAst]) { Value $a.Right.Expression } else { JoinOf $a.Right }
+      if ($null -eq $right) { $right = @{ dynamic = $a.Right.Extent.Text } }
       [void]$items.Add(@{ kind = 'assign'; name = $left.VariablePath.UserPath; value = $right })
     } else {
       foreach ($v in $left.FindAll({ param($x) $x -is [System.Management.Automation.Language.VariableExpressionAst] }, $true)) { [void]$unstable.Add($v.VariablePath.UserPath) }
@@ -406,6 +425,10 @@ function valueOf(raw: unknown): Value {
     return { expand: raw.expand.map(partOf), text: raw.text };
   }
   if ('array' in raw) return { array: list(raw.array).map(valueOf) };
+  if ('join' in raw) {
+    if (!Array.isArray(raw.join) || raw.join.length !== 2) throw new Error('bad value');
+    return { join: [valueOf(raw.join[0]), valueOf(raw.join[1])] };
+  }
   if ('dynamic' in raw) {
     if (typeof raw.dynamic !== 'string') throw new Error('bad value');
     return { dynamic: raw.dynamic };
@@ -541,6 +564,17 @@ export async function readPowerShell(source: string, ctx: ReadCtx, run: PowerShe
           text += piece;
         }
         return text;
+      }
+      if ('join' in value) {
+        const parent = textOf(value.join[0], here);
+        const child = textOf(value.join[1], here);
+        if (parent === null || child === null) return null;
+        // Join-Path asks the path's provider to join, so a provider path or a drive-relative C: gives something other
+        // than the two strings joined (Join-Path Env: '\x' gives \x).
+        if (/[*?[]/.test(parent) || (parent.includes(':') && !/^[A-Za-z]:[\\/]/.test(parent)) || child.includes(':')) return null;
+        const head = parent.replace(/[\\/]+$/, '');
+        if (!head || !child.replace(/^[\\/]+|[\\/]+$/g, '')) return null;
+        return `${head}\\${child.replace(/^[\\/]+/, '')}`;
       }
       return null;
     };

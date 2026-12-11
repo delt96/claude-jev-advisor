@@ -6,14 +6,14 @@ const win = path.win32;
 export const BUILD_DIRS: ReadonlySet<string> = new Set(['target', 'build', 'dist', 'out', 'node_modules', 'coverage', '__pycache__', '.pytest_cache', '.gradle', '.next', '.nuxt', '.turbo', '.cache', 'bin', 'obj']);
 const MAX_LISTED = 3;
 
-export type Probe = { exists(p: string): boolean; isIgnored(p: string): boolean };
+export type Probe = { exists(p: string): boolean; isFolder?(p: string): boolean; isIgnored(p: string): boolean };
 export type RmTarget = { shown: string; path: string | null };
 export type RmDecision = { decision: 'ask' | 'deny'; reason: string; targets?: RmTarget[] };
 export type Shell = 'bash' | 'powershell' | 'cmd';
 export type SkipReason = 'temp' | 'superpowers' | 'missing' | 'build' | 'drive' | 'whatif';
 export type Skipped = { shown: string; why: SkipReason };
-export type ReadCtx = { cwd: string | null; home: string; tmpdirs: string[]; env: Record<string, string | undefined>; probe: Probe; skipped?: Skipped[] };
-export type ShellCall = { name: string; args: (string | null)[]; cwd: string | null; raw: string; piped?: boolean };
+export type ReadCtx = { cwd: string | null; home: string; tmpdirs: string[]; env: Record<string, string | undefined>; probe: Probe; skipped?: Skipped[]; noMktemp?: boolean };
+export type ShellCall = { name: string; args: (string | null)[]; cwd: string | null; raw: string; piped?: boolean; noMktemp?: boolean };
 export type ReadResult = { deny: string | null; targets: RmTarget[]; failed: string[]; shells: ShellCall[] };
 export type Resolved = { path: string } | { unc: string } | { unresolvable: string };
 
@@ -23,7 +23,7 @@ export const emptyRead = (): ReadResult => ({ deny: null, targets: [], failed: [
 export const DELETE_WORDS = /(?<![\w.-])(?:rm|rmdir|del|erase|rd|ri|remove-item)(?![\w-])|(?:\.|::)\s*delete\w*/i;
 
 export function isInside(child: string, parent: string): boolean {
-  const c = child.toLowerCase();
+  const c = child.toLowerCase().replace(/\\+$/, '');
   const p = parent.toLowerCase().replace(/\\+$/, '');
   return c.startsWith(`${p}\\`);
 }
@@ -39,7 +39,7 @@ export function judgePath(p: string, pattern: string | null, ctx: Pick<ReadCtx, 
     return null;
   };
   const narrowPattern = pattern !== null && !/^[*?.]+$/.test(pattern);
-  if (ctx.tmpdirs.some((t) => isInside(p, t) || (narrowPattern && p.toLowerCase() === t.toLowerCase().replace(/\\+$/, '')))) return skip('temp');
+  if (ctx.tmpdirs.some((t) => isInside(p, t) || (narrowPattern && p.toLowerCase().replace(/\\+$/, '') === t.toLowerCase().replace(/\\+$/, '')))) return skip('temp');
   if (segments(p).includes('.superpowers')) return skip('superpowers');
   if (pattern === null && !ctx.probe.exists(p)) return skip('missing');
   if (insideIgnoredBuildDir(p, ctx.probe)) return skip('build');
@@ -135,6 +135,9 @@ export function hookOutput({ decision, reason }: RmDecision): string {
 export const realProbe: Probe = {
   exists(p) {
     try { fs.lstatSync(p); return true; } catch { return false; }
+  },
+  isFolder(p) {
+    try { return fs.statSync(p).isDirectory(); } catch { return false; }
   },
   isIgnored(p) {
     const r = spawnSync('git', ['-C', win.dirname(p), 'check-ignore', '-q', '--', p], { timeout: 3000, windowsHide: true });

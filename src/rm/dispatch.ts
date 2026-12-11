@@ -140,7 +140,9 @@ async function readNested(shell: Shell, script: string, ctx: ReadCtx, run: Power
       const why = nested.script === null ? `a ${call.name} script that cannot be worked out (${call.raw})` : `shells nested more than ${MAX_NESTING} deep (${call.raw})`;
       return { ...merged, deny: denyReason(shell, why) };
     }
-    const inner = await readNested(nested.shell, nested.script, { ...ctx, cwd: nested.moved ? null : call.cwd }, run, depth + 1);
+    // cmd and PowerShell can change Path or TMPDIR in too many ways to look for, so a bash they start gets no mktemp.
+    const noMktemp = call.noMktemp || (shell !== 'bash' && nested.shell === 'bash') ? { noMktemp: true } : {};
+    const inner = await readNested(nested.shell, nested.script, { ...ctx, cwd: nested.moved ? null : call.cwd, ...noMktemp }, run, depth + 1);
     if (inner.deny !== null) return { ...merged, deny: inner.deny };
     merged.targets.push(...inner.targets);
     merged.failed.push(...inner.failed);

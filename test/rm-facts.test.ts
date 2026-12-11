@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { candidateKind, createsTarget, gatherFacts, namesTarget, readSessionLog, realFactProbe, type CallKind, type FactProbe, type TargetFacts, type ToolCall } from '../src/rm/facts.js';
+import { agentLogPath, candidateKind, createsTarget, gatherFacts, namesTarget, readSessionLog, realFactProbe, walkShell, type CallKind, type FactProbe, type TargetFacts, type ToolCall } from '../src/rm/facts.js';
 
 const PROJECT = 'C:\\workspace\\app';
 const START = Date.parse('2026-10-03T01:00:00.000Z');
@@ -54,7 +54,7 @@ test('the session log has the first timestamp and the main-chain calls that touc
       { tool: 'Bash', file: null, text: 'ls', kind: 'shell', cwd: null },
     ],
   });
-  assert.equal(readSessionLog(file, 100), null);
+  assert.equal(readSessionLog(file, { maxBytes: 100 }), null);
   assert.equal(readSessionLog(path.join(os.tmpdir(), 'no-such-cja.jsonl')), null);
 });
 
@@ -145,7 +145,7 @@ test('gathered facts keep the first call that names the target and the last two,
   assert.equal(gatherFacts('C:\\gone', session, fakeProbe({ info: () => null }), 50), null);
 });
 
-test('a shell command creates the target only by a redirect, touch, mkdir or curl -o', () => {
+test('a shell command creates the target by a redirect, touch, mkdir, curl -o or cp', () => {
   const file = 'C:\\workspace\\app\\probe.txt';
   const folder = 'C:\\workspace\\app\\tmp-check';
   for (const [command, target, expected] of [
@@ -169,7 +169,7 @@ test('a shell command creates the target only by a redirect, touch, mkdir or cur
     ["sed -i 's/a/b/' probe.txt", file, false],
     ['echo hi > other/probe.txt', file, false],
     ['echo hi > my-probe.txt', file, false],
-    ['cp notes.md probe.txt', file, false],
+    ['mv notes.md probe.txt', file, false],
     ["mkdir -p backup\nsed -i 's/old/new/' probe.txt", file, false],
     ["touch .done\nsed -i 's/old/new/' probe.txt", file, false],
     ["# touch up wording\nsed -i 's/old/new/' probe.txt", file, false],
@@ -357,4 +357,166 @@ test('inside one shell call, PowerShell location commands also stop relative nam
     assert.equal(createsTarget(bash(`${move}; echo hi > probe.txt`), 'C:\\workspace\\app\\probe.txt'), false, move);
   }
   assert.equal(createsTarget(bash('echo hi > probe.txt'), 'C:\\workspace\\app\\probe.txt'), true);
+});
+
+test('cp makes a path when its operands and options identify the destination; mv makes nothing', () => {
+  const t = (command: string, target: string) => createsTarget(bash(command), `${PROJECT}\\${target}`);
+  assert.equal(t('cp src/probe.txt out/', 'out\\probe.txt'), true);
+  assert.equal(t('cp src/probe.txt out/', 'out'), false);
+  assert.equal(t('cp src/probe.txt out', 'out'), false);
+  assert.equal(t('cp src/probe.txt out', 'out\\probe.txt'), false);
+  assert.equal(t('cp -T src out', 'out'), true);
+  assert.equal(t('cp --no-target-directory src out', 'out'), true);
+  assert.equal(t('cp a.txt b.txt', 'b.txt'), false);
+  assert.equal(t('cp -r src dst', 'dst'), false);
+  assert.equal(t('cp a b dir', 'dir'), false);
+  assert.equal(t('cp a b dir', 'dir\\b'), true);
+  assert.equal(t('cp -t dir a b', 'dir\\a'), true);
+  assert.equal(t('cp --target-directory=dir a', 'dir\\a'), true);
+  assert.equal(t('cp -S .bak a b', 'b'), false);
+  assert.equal(t('cp -T -S .bak a b', 'b'), true);
+  assert.equal(t('cp -S .bak a b', '.bak'), false);
+  assert.equal(t('cp -- -a.txt b.txt', 'b.txt'), false);
+  assert.equal(t('cp -T -- -a.txt b.txt', 'b.txt'), true);
+  assert.equal(t('cp a.txt', 'a.txt'), false);
+  assert.equal(t('mv a.txt b.txt', 'b.txt'), false);
+  assert.equal(t('cp -tdir a b', 'dir\\a'), true);
+  assert.equal(t('cp -tdir a b', 'b'), false);
+  assert.equal(t('cp -S.bak a b', 'b'), false);
+  assert.equal(t('cp -T -S.bak a b', 'b'), true);
+  assert.equal(t('cp -n a b', 'b'), false);
+  assert.equal(t('cp --no-clobber a b', 'b'), false);
+  assert.equal(t('cp -t', 'a'), false);
+  assert.equal(t('cp "$X" b', 'b'), false);
+  assert.equal(t('cp a .', '.'), false);
+  assert.equal(t('cp --parents -t out src/probe.txt', 'out\\probe.txt'), false);
+  assert.equal(t('cp --parents -t out src/probe.txt', 'out\\src\\probe.txt'), false);
+  assert.equal(t('cp -i a b', 'b'), false);
+  assert.equal(t('cp --attributes-only a b', 'b'), false);
+  assert.equal(t('cp --help a b', 'b'), false);
+  assert.equal(t('cp -rf a b', 'b'), false);
+  assert.equal(t('cp -rfT a b', 'b'), true);
+  assert.equal(namesTarget(bash('cp src/probe.txt out/'), `${PROJECT}\\out\\probe.txt`, false), true);
+});
+
+test('a literal variable set in the same call is read where the call makes a file', () => {
+  const target = `${PROJECT}\\probe.txt`;
+  assert.equal(createsTarget(bash('P=probe.txt; echo x > "$P"'), target), true);
+  assert.equal(createsTarget(bash('P=probe.txt; touch ${P}'), target), true);
+  assert.equal(createsTarget(bash('D=C:/workspace/app; touch "$D/probe.txt"'), target), true);
+  for (const command of [
+    "P=probe.txt; echo x > '$P'",
+    'P=probe.txt; echo x > \\$P',
+    'P=probe.txt; P=$(date); echo x > "$P"',
+    'P=probe.txt touch "$P"',
+    'P=*.txt; touch "$P"',
+    'x && P=probe.txt; touch "$P"',
+    '(P=probe.txt); touch "$P"',
+    'P=probe.txt & touch "$P"',
+    'echo | P=probe.txt; touch "$P"',
+    'P=probe.txt; unset P; touch "$P"',
+    'P=probe.txt; read P; touch "$P"',
+    'x &&\nP=probe.txt; touch "$P"',
+    'x ||\nP=probe.txt; touch "$P"',
+    'echo |\nP=probe.txt; touch "$P"',
+    'x && # note\n  P=probe.txt; touch "$P"',
+  ]) assert.equal(createsTarget(bash(command), target), false, command);
+  assert.equal(createsTarget(bash('IFS=,; P=a,b; touch $P'), `${PROJECT}\\a,b`), false);
+  assert.equal(createsTarget(bash("P='a b.txt'; touch \"$P\""), `${PROJECT}\\a b.txt`), true);
+  assert.equal(createsTarget(bash("P='a b.txt'; touch $P"), `${PROJECT}\\a b.txt`), false);
+  assert.equal(createsTarget({ ...bash('P=probe.txt; echo x > "$P"'), tool: 'PowerShell' }, target), false);
+});
+
+test('a literal cd in the same call moves where relative names point', () => {
+  const sub = `${PROJECT}\\sub`;
+  assert.equal(createsTarget(bash('cd "C:/workspace/app/sub" && mkdir -p sim-out/t11'), `${sub}\\sim-out\\t11`), true);
+  assert.equal(createsTarget(bash('cd "C:\\workspace\\app\\sub" && touch f.txt'), `${sub}\\f.txt`), true);
+  assert.equal(createsTarget(bash('cd sub && touch f.txt'), `${sub}\\f.txt`), true);
+  assert.equal(createsTarget(bash('cd sub && touch f.txt'), `${PROJECT}\\f.txt`), false);
+  assert.equal(createsTarget(bash('D=sub; cd "$D" && touch f.txt'), `${sub}\\f.txt`), true);
+  assert.equal(createsTarget(bash('(cd sub && touch f.txt); touch g.txt'), `${PROJECT}\\g.txt`), true);
+  assert.equal(createsTarget(bash('(cd sub && touch f.txt); touch g.txt'), `${sub}\\g.txt`), false);
+  assert.equal(createsTarget({ ...bash('cd sub && touch f.txt'), tool: 'PowerShell' }, `${sub}\\f.txt`), false);
+  assert.equal(createsTarget(bash('mkdir -p sub && cd sub && touch f.txt'), `${sub}\\f.txt`), true);
+  assert.equal(createsTarget(bash('cd sub && cd t && touch f.txt'), `${sub}\\t\\f.txt`), true);
+  assert.equal(createsTarget(bash('! cd sub && touch f.txt'), `${sub}\\f.txt`), false);
+  assert.equal(createsTarget(bash('case $x in a) ;; esac; cd sub && touch f.txt'), `${sub}\\f.txt`), false);
+  assert.equal(createsTarget(bash('cd sub &&\n  touch f.txt'), `${sub}\\f.txt`), true);
+  assert.equal(createsTarget(bash('x ||\n  cd sub && touch f.txt'), `${sub}\\f.txt`), false);
+  assert.equal(createsTarget(bash('ls |\n  cd sub && touch f.txt'), `${sub}\\f.txt`), false);
+  assert.equal(namesTarget(bash('cd sub && touch f.txt'), `${PROJECT}\\f.txt`, false), false);
+  assert.equal(namesTarget(bash('cd sub && touch f.txt'), `${sub}\\f.txt`, false), true);
+  for (const command of ['cd; touch f.txt', 'cd ~; touch f.txt', 'cd -; touch f.txt', 'pushd sub; touch f.txt', 'x && cd sub; touch f.txt', 'ls | cd sub; touch f.txt', 'cd "$X"; touch f.txt', 'cd sub; touch f.txt', 'cd sub & touch f.txt', 'cd C:sub && touch f.txt', 'cd //srv/share && touch f.txt']) {
+    assert.equal(createsTarget(bash(command), `${sub}\\f.txt`), false, command);
+    assert.equal(createsTarget(bash(command), `${PROJECT}\\f.txt`), false, command);
+  }
+});
+
+test('a call names the target through its own cd and variables, so a read first means it was there', () => {
+  const target = `${PROJECT}\\sub\\probe.txt`;
+  const read = bash('DIR=sub; cat "$DIR/probe.txt"');
+  assert.equal(namesTarget(read, target, false), true);
+  assert.equal(createsTarget(read, target), false);
+  assert.equal(gatherFacts(target, { startedAt: START, calls: [read, bash('cd sub && echo x > probe.txt')] }, fakeProbe(), 50)?.existedBefore, true);
+  assert.equal(gatherFacts(target, { startedAt: START, calls: [bash('cd "C:/workspace/app/sub" && echo x > probe.txt')] }, fakeProbe(), 50)?.existedBefore, false);
+  assert.equal(namesTarget(bash('cd sub && touch d/f.txt'), `${PROJECT}\\sub\\d`, true), true);
+  assert.equal(namesTarget(bash('cd sub && touch dd/f.txt'), `${PROJECT}\\sub\\d`, true), false);
+  assert.equal(namesTarget(bash('cd sub && rm probe.txt'), target, false), false);
+});
+
+test('Bash command paths and prefix assignments name a target without creating it', () => {
+  for (const [command, relative] of [
+    ['./run.sh --fast', 'run.sh'],
+    ['sub/run.sh', 'sub\\run.sh'],
+    ['CONFIG=probe.txt node x.js', 'probe.txt'],
+    ['D=sub; CONFIG="$D/probe.txt" node x.js', 'sub\\probe.txt'],
+    ["CONFIG='probe file.txt'; CFG=$CONFIG node x.js", 'probe file.txt'],
+  ]) {
+    const target = PROJECT + '\\' + relative;
+    assert.equal(namesTarget(bash(command), target, false), true, command);
+    assert.equal(createsTarget(bash(command), target), false, command);
+  }
+  assert.equal(namesTarget(bash('cd sub && ./run.sh'), PROJECT + '\\run.sh', false), false);
+  assert.equal(namesTarget(bash('cd sub && ./run.sh'), PROJECT + '\\sub\\run.sh', false), true);
+});
+
+test('walking a long && list preserves every step and the final working directory', () => {
+  const call = bash(['cd sub', ...Array<string>(5998).fill('true'), 'touch last.txt'].join(' && '));
+  const steps = walkShell(call);
+  assert.equal(steps.length, 6000);
+  assert.equal(steps.at(-1)?.cwd, PROJECT + '\\sub');
+});
+
+test('gatherFacts stops when its deadline has passed', () => {
+  const session = { startedAt: START, calls: [bash('touch probe.txt')] };
+  assert.equal(gatherFacts(PROJECT + '\\probe.txt', session, fakeProbe(), 50, Date.now() - 1), null);
+});
+
+test('a subagent call reads its own log too, merged with the main log by time', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cja-sub-'));
+  const main = path.join(dir, 's.jsonl');
+  const at = (minute: string) => ({ timestamp: `2026-10-03T01:${minute}:00.000Z` });
+  const lines = (rows: object[]) => `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
+  fs.writeFileSync(main, lines([
+    { type: 'user', ...at('00'), message: { content: 'go' } },
+    useTool('Bash', { command: 'echo m1 > m1.txt' }, at('01'), 'b1'),
+    useTool('Bash', { command: 'echo m2 > m2.txt' }, at('03'), 'b2'),
+  ]));
+  fs.mkdirSync(path.join(dir, 's', 'subagents', 'workflows', 'wf1'), { recursive: true });
+  const subRows = [useTool('Bash', { command: 'echo s1 > s1.txt' }, { ...at('02'), isSidechain: true }, 'b9')];
+  fs.writeFileSync(path.join(dir, 's', 'subagents', 'agent-abc.jsonl'), lines(subRows));
+  fs.writeFileSync(path.join(dir, 's', 'subagents', 'workflows', 'wf1', 'agent-def.jsonl'), lines(subRows));
+  const texts = (agentId: string | null) => readSessionLog(main, { agentId })?.calls.map((c) => c.text);
+  assert.deepEqual(texts('abc'), ['echo m1 > m1.txt', 'echo s1 > s1.txt', 'echo m2 > m2.txt']);
+  assert.deepEqual(texts('def'), ['echo m1 > m1.txt', 'echo s1 > s1.txt', 'echo m2 > m2.txt']);
+  assert.equal(readSessionLog(main, { agentId: 'abc' })?.startedAt, Date.parse('2026-10-03T01:00:00.000Z'));
+  for (const agentId of [null, 'nope', '../s/subagents/agent-abc', 'a/b']) assert.deepEqual(texts(agentId), ['echo m1 > m1.txt', 'echo m2 > m2.txt'], String(agentId));
+  assert.equal(agentLogPath(main, '../x'), null);
+  assert.equal(agentLogPath(main, 'def', Date.now() - 1), null);
+  const size = fs.statSync(main).size;
+  fs.appendFileSync(path.join(dir, 's', 'subagents', 'agent-abc.jsonl'), 'x'.repeat(size));
+  assert.deepEqual(readSessionLog(main, { agentId: 'abc', maxBytes: size + 10 })?.calls.map((c) => c.text), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
+  assert.equal(readSessionLog(main, { agentId: 'def', deadline: Date.now() - 1 }), null);
+  fs.mkdirSync(path.join(dir, 's', 'subagents', 'agent-dirlike.jsonl'));
+  assert.deepEqual(texts('dirlike'), ['echo m1 > m1.txt', 'echo m2 > m2.txt']);
 });

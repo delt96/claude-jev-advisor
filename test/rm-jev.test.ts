@@ -285,3 +285,20 @@ test('a recovered target and a session test file: Jev is asked only about the te
   const [log] = logLines(home);
   assert.deepEqual(log.targets.map((t: { lift: string }) => t.lift), ['jev', 'git']);
 });
+
+test('a file a subagent wrote is judged when that subagent deletes it', async () => {
+  const { home, transcript } = setup();
+  const sub = path.join(transcript.replace(/\.jsonl$/, ''), 'subagents');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, 'agent-a1.jsonl'), `${[
+    { type: 'assistant', isSidechain: true, timestamp: STARTED, cwd: PROJECT, message: { content: [{ type: 'tool_use', id: 's1', name: 'Write', input: { file_path: 'C:/workspace/proj/sub-made.json', content: '{}' } }] } },
+    { type: 'user', isSidechain: true, timestamp: STARTED, message: { content: [{ type: 'tool_result', tool_use_id: 's1', content: 'ok' }] }, toolUseResult: { type: 'create' } },
+  ].map((r) => JSON.stringify(r)).join('\n')}\n`);
+  const call = (agent: object) => JSON.stringify({ session_id: 'sess-1', transcript_path: transcript, cwd: PROJECT, tool_name: 'Bash', tool_input: { command: 'rm -f sub-made.json', description: 'Clean up' }, ...agent });
+  const bodies: string[] = [];
+  assert.match(JSON.parse((await runRmHook(call({ agent_id: 'a1' }), deps(home, jev([0.93], bodies))))!).systemMessage, /sub-made\.json/);
+  assert.equal(bodies.length, 1);
+  const none: string[] = [];
+  assert.equal(JSON.parse((await runRmHook(call({}), deps(home, jev([0.93], none))))!).hookSpecificOutput.permissionDecision, 'ask');
+  assert.equal(none.length, 0);
+});
