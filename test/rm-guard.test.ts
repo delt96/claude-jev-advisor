@@ -425,6 +425,15 @@ test('a plain cd or pushd with one existing folder argument succeeds', () => {
   assert.equal(decision('T=$(mktemp -d) && { cd "$T"; rm -rf out; }'), 'ask');
 });
 
+test('with CDPATH set, a cd to a bare relative name may land anywhere', () => {
+  assert.equal(decision('cd w; rm -rf src', { cwd: TMP }), 'none');
+  assert.equal(decision('cd w; rm -rf src', { cwd: TMP, env: { CDPATH: '/c/real' } }), 'deny');
+  assert.equal(decision('CDPATH=/c/real; cd w; rm -rf src', { cwd: TMP }), 'deny');
+  assert.equal(decision('cd ./w; rm -rf src', { cwd: TMP, env: { CDPATH: '/c/real' } }), 'none');
+  assert.equal(decision('cd ../Temp/w; rm -rf src', { cwd: TMP, env: { CDPATH: '/c/real' } }), 'none');
+  assert.equal(decision('cd /tmp/w; rm -rf src', { env: { CDPATH: '/c/real' } }), 'none');
+});
+
 test('pipelines, subshells and function definitions keep the enclosing && chain open', () => {
   const missing = { exists: (p: string) => p !== TMP + '\\w' && p !== 'C:\\real' };
   for (const command of [
@@ -585,6 +594,42 @@ test('mktemp cannot be inferred after Bash lookup-table or dynamic nameref chang
     'X=TMP; declare -n r=${X}DIR; r=/c/x; T=$(mktemp -d) && rm -rf "$T/../sibling"',
   ]) assert.equal(decision(command), 'deny', command);
   assert.equal(decision('T=$(mktemp -d) && rm -rf "$T"'), 'none');
+});
+
+test('bash writes through fd names, getopts, wait -p, coproc, := defaults and subscripts make a mktemp name unknown', () => {
+  for (const command of [
+    'T=$(mktemp -d); exec {T}>/dev/null; rm -rf "$T"',
+    'T=$(mktemp -d); getopts ab T; rm -rf "$T"',
+    'T=$(mktemp -d); wait -n -p T; rm -rf "$T"',
+    'T=$(mktemp -d); wait -p T; rm -rf "$T"',
+    'T=$(mktemp -d); coproc T { :; }; rm -rf "$T"',
+    'T=$(mktemp -d); : "${T:=/c/real}"; rm -rf "$T"',
+    'T=$(mktemp -d); : "${T=/c/real}"; rm -rf "$T"',
+    'T=$(mktemp -d); x[T=1]=2; rm -rf "$T"',
+    'T=$(mktemp -d); echo ${x[T=1]}; rm -rf "$T"',
+  ]) assert.equal(decision(command), 'deny', command);
+  for (const command of [
+    'T=$(mktemp -d); exec {U}>/dev/null; rm -rf "$T"',
+    'T=$(mktemp -d); getopts ab U; rm -rf "$T"',
+    'T=$(mktemp -d); echo "${T:-x}"; rm -rf "$T"',
+    'T=$(mktemp -d); echo ${x[1]}; rm -rf "$T"',
+  ]) assert.equal(decision(command), 'none', command);
+});
+
+test('a nameref declared without a target makes mktemp unknown', () => {
+  for (const command of [
+    'X=TMP; declare -n r; r=${X}DIR; r=/c/x; T=$(mktemp -d) && rm -rf "$T/../sibling"',
+    'X=TMP; local -n r; r=${X}DIR; r=/c/x; T=$(mktemp -d) && rm -rf "$T/../sibling"',
+    'X=TMP; typeset -n r; r=${X}DIR; r=/c/x; T=$(mktemp -d) && rm -rf "$T/../sibling"',
+  ]) assert.equal(decision(command), 'deny', command);
+  assert.equal(decision('declare r; T=$(mktemp -d) && rm -rf "$T"'), 'none');
+});
+
+test('an arithmetic command keeps the assignments it makes', () => {
+  assert.notEqual(decision('T=/tmp/a; ((T=5)); rm -rf "$T"'), 'none');
+  assert.notEqual(decision('T=/tmp/a; for ((T=0;T<1;T++)); do :; done; rm -rf "$T"'), 'none');
+  assert.equal(decision('for ((i=0;i<3;i++)); do rm -rf /tmp/x$i; done'), 'none');
+  assert.equal(decision('T=/tmp/a; (T=/c/real); rm -rf "$T"'), 'none');
 });
 
 test('a mktemp result a loop pass sets may also be empty at the next pass', () => {

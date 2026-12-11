@@ -39,8 +39,9 @@ const MKTEMP = /^\u0002?\$\(mktemp((?:[ \t]+[A-Za-z0-9._=-]+)*)[ \t]*\)\u0002?$/
 type Word = { value: string; dynamic: boolean; glob: boolean; tilde: boolean; brace: boolean; literal: boolean };
 type Expandable = Pick<Word, 'value' | 'dynamic'> & Partial<Pick<Word, 'literal'>>;
 type WordToken = Word & { type: 'word' };
-type Token = WordToken | { type: 'op'; value: string } | { type: 'here' };
-type Command = { words: WordToken[]; after: string | null; here: boolean };
+// arith: the expression of the arithmetic command `((…))` this `(` opens.
+type Token = WordToken | { type: 'op'; value: string; arith?: string } | { type: 'here' };
+type Command = { words: WordToken[]; after: string | null; here: boolean; arith?: string };
 // null: a value that cannot be worked out; otherwise every value the variable or folder may hold.
 type Values = string[] | null;
 type Vars = Map<string, Values>;
@@ -53,7 +54,7 @@ type Element = { before: Map<string, Before>; broken: boolean };
 // start, mode: the state and mode where the block sits in the enclosing element; fn: a function body, which runs later.
 type Opened = { outer: Element; start: State; mode: Mode; fn: boolean };
 type Frame = Opened & (
-  | { kind: 'subshell' }
+  | { kind: 'subshell'; writes: string[] }
   | { kind: 'if'; pre: State | null; ends: State[]; hasElse: boolean }
   | { kind: 'case'; ends: State[] }
   | { kind: 'group' }
@@ -75,7 +76,8 @@ export type DecideInput = {
   env?: Record<string, string | undefined>;
   probe: Probe;
 };
-type Ctx = { cwds: Values; home: string; tmpdirs: string[]; probe: Probe; skipped?: Skipped[]; vars: Vars; ifs: boolean };
+// cdpath: CDPATH is set or named, so a cd to a bare relative name may go to a folder under one of its entries.
+type Ctx = { cwds: Values; home: string; tmpdirs: string[]; probe: Probe; skipped?: Skipped[]; vars: Vars; ifs: boolean; cdpath: boolean };
 
 export function stripHeredocs(text: string): string {
   const out: string[] = [];
@@ -96,6 +98,7 @@ function tokenize(text: string, arithmetic: string[]): Token[] {
   const tokens: Token[] = [];
   let i = 0;
   let arithmeticEnd = 0;
+  let arithmeticCommand = { at: -1, expression: '' };
   let word = null as Word | null;
   let skipNextWord = false;
   const start = (): Word => (word ??= { value: '', dynamic: false, glob: false, tilde: false, brace: false, literal: false });
@@ -202,11 +205,18 @@ function tokenize(text: string, arithmetic: string[]): Token[] {
     const op = OPERATORS.find((o) => text.startsWith(o, i) && !(o.startsWith(';') && o.endsWith('&') && text[i + o.length] === '>'));
     if (op === '(' && text[i + 1] === '(' && i >= arithmeticEnd) {
       const start = i;
-      arithmetic.push(readBalanced('(', ')'));
+      const expression = readBalanced('(', ')');
+      arithmetic.push(expression);
       arithmeticEnd = i;
+      arithmeticCommand = { at: start, expression };
       i = start;
     }
-    if (op) { finish(); tokens.push({ type: 'op', value: op }); i += op.length; continue; }
+    if (op) {
+      finish();
+      tokens.push({ type: 'op', value: op, ...(i === arithmeticCommand.at ? { arith: arithmeticCommand.expression } : {}) });
+      i += op.length;
+      continue;
+    }
     const w = start();
     if (c === '~' && w.value === '') w.tilde = true;
     if ('*?['.includes(c)) w.glob = true;
@@ -224,7 +234,7 @@ function splitCommands(tokens: Token[]): Command[] {
   let here = false;
   for (const t of tokens) {
     if (t.type === 'op' && SEPARATORS.has(t.value)) {
-      commands.push({ words: current, after: t.value, here });
+      commands.push({ words: current, after: t.value, here, ...(t.arith !== undefined ? { arith: t.arith } : {}) });
       current = [];
       here = false;
     } else if (t.type === 'word') current.push(t);
@@ -453,7 +463,7 @@ function cdValues(arg: WordToken | undefined, name: string, ctx: Ctx, values: Va
     const at = (cwd: string | null) => toWindowsPath({ ...arg, value }, cwd, ctx.home, ctx.tmpdirs[0]);
     const resolved = at(null);
     if (resolved.path) out.push(resolved.path);
-    else if (resolved.unknown || ctx.cwds === null) return null;
+    else if (resolved.unknown || ctx.cwds === null || (ctx.cdpath && !/^\.\.?(?:[\\/]|$)/.test(value))) return null;
     else for (const cwd of ctx.cwds) out.push(at(cwd).path!);
   }
   return union(out);
@@ -606,6 +616,12 @@ function setsBuiltName(commands: Command[]): boolean {
   return false;
 }
 
+// The names an arithmetic expression assigns, with `=`, an operator and `=`, `++` or `--`.
+function arithmeticWrites(expression: string): string[] {
+  const writes = /(?:\b([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:[+\-]{2}|(?:<<|>>|[+\-*/%&^|])?=(?!=))|(?:\+\+|--)\s*([A-Za-z_]\w*))/g;
+  return [...expression.matchAll(writes)].map((match) => match[1] ?? match[2]);
+}
+
 function unsupportedWrites(commands: Command[], arithmetic: string[]): { names: Set<string>; changesMktemp: boolean } {
   const names = new Set<string>();
   let changesMktemp = false;
@@ -613,13 +629,17 @@ function unsupportedWrites(commands: Command[], arithmetic: string[]): { names: 
     const name = /^([A-Za-z_]\w*)(?:\[.*\])?$/.exec(value)?.[1];
     if (name !== undefined) names.add(name);
   };
-  const addArithmetic = (expression: string) => {
-    const writes = /(?:\b([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*(?:[+\-]{2}|(?:<<|>>|[+\-*/%&^|])?=(?!=))|(?:\+\+|--)\s*([A-Za-z_]\w*))/g;
-    for (const match of expression.matchAll(writes)) names.add(match[1] ?? match[2]);
-  };
+  const addArithmetic = (expression: string) => { for (const name of arithmeticWrites(expression)) names.add(name); };
   const compoundAssignment = /^([A-Za-z_]\w*)(?:\[[^\]]*\]\+?|\+)=/;
   for (const expression of arithmetic) addArithmetic(expression);
   for (const { words } of commands) {
+    for (const { value } of words) {
+      // `exec {T}>file` stores a descriptor number, `${T:=x}` and `${T=x}` a default; a subscript is arithmetic.
+      const descriptor = /^\{([A-Za-z_]\w*)\}$/.exec(value);
+      if (descriptor) names.add(descriptor[1]);
+      for (const m of value.matchAll(/\$\{([A-Za-z_]\w*):?=/g)) names.add(m[1]);
+      for (const m of value.matchAll(/\[([^\]]*)\]/g)) addArithmetic(m[1]);
+    }
     const command = stripPrefixes(words);
     for (const word of command) {
       const changed = compoundAssignment.exec(word.value);
@@ -632,6 +652,13 @@ function unsupportedWrites(commands: Command[], arithmetic: string[]): { names: 
     const args = rest.map((w) => plain(w.value));
     if (name === 'let') {
       args.forEach(addArithmetic);
+    } else if (name === 'getopts') {
+      add(args[1] ?? '');
+    } else if (name === 'wait') {
+      args.forEach((arg, k) => { if (/^-[a-z]*p$/.test(arg)) add(args[k + 1] ?? ''); });
+    } else if (name === 'coproc') {
+      add(args[0] ?? '');
+      add('COPROC');
     } else if (name !== null && NAME_READERS.has(name)) {
       const valueOptions = name === 'read' ? 'adinNptu' : 'cCnOsu';
       let i = 0;
@@ -670,8 +697,11 @@ function unsupportedWrites(commands: Command[], arithmetic: string[]): { names: 
         const changed = compoundAssignment.exec(arg);
         if (changed && DECLARERS.has(name)) names.add(changed[1]);
         const equal = arg.indexOf('=');
-        if (equal === -1) add(arg);
-        else if (nameref && (name === 'declare' || name === 'typeset' || name === 'local')) {
+        if (equal === -1) {
+          add(arg);
+          // A nameref with no target yet can be pointed at TMPDIR by a later assignment.
+          if (nameref && (name === 'declare' || name === 'typeset' || name === 'local')) changesMktemp = true;
+        } else if (nameref && (name === 'declare' || name === 'typeset' || name === 'local')) {
           add(arg.slice(0, equal));
           const target = arg.slice(equal + 1);
           add(target);
@@ -698,6 +728,10 @@ function loopBody(steps: Step[], i: number, j: number): Step[] {
   return body;
 }
 
+// An arithmetic assignment stores a number, and every number names a file the same way '0' does; one that fails
+// (`((T=/c/x))` is a syntax error) leaves the value as it was.
+const ARITHMETIC_VALUE = '0';
+
 const sameValues = (a: Values | undefined, b: Values | undefined) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skipped, noMktemp }: ReadCtx): ReadResult {
@@ -706,7 +740,7 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
   const arithmetic: string[] = [];
   const commands = splitCommands(tokenize(stripHeredocs(command), arithmetic));
   const vars: Vars = new Map(KNOWN_ENV.filter((n) => env[n]).map((n): [string, Values] => [n, [env[n] as string]]));
-  const ctx: Ctx = { cwds: cwd === null ? null : [cwd], home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands) };
+  const ctx: Ctx = { cwds: cwd === null ? null : [cwd], home, tmpdirs, probe, skipped, vars, ifs: /\bIFS\b/.test(command.replace(/['"\\]/g, '')) || setsBuiltName(commands), cdpath: Boolean(env.CDPATH) || /\bCDPATH\b/.test(command) };
   const writes = unsupportedWrites(commands, arithmetic);
   const mktemp = noMktemp || writes.changesMktemp ? null : mktempDir(command, commands, env, home, tmpdirs);
   ctx.vars.set('PWD', ctx.cwds);
@@ -788,7 +822,8 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     const found: [string, WordToken][] = [];
     const cds: { arg: WordToken | undefined; name: string }[] = [];
     const headers: string[] = [];
-    // A ( ) subshell's changes never reach the next pass, so they are not counted.
+    const counted: string[] = [];
+    // A ( ) subshell's changes never reach the next pass, so they are not counted; an arithmetic command's are.
     let depth = 0;
     for (const step of body) {
       const inside = depth > 0;
@@ -796,6 +831,7 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
         changed.add(step.header);
         headers.push(step.header);
       }
+      if (step.arith !== undefined && !inside) counted.push(...arithmeticWrites(step.arith));
       if (step.opens) depth++;
       else if (step.closes && depth > 0) depth--;
       if (step.pattern || inside) continue;
@@ -805,12 +841,13 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
       const name = rest.length ? commandName(rest[0]) : null;
       if (name === 'cd' || name === 'pushd' || name === 'popd') cds.push({ arg: rest[1], name });
     }
-    for (const [name] of found) changed.add(name);
+    for (const name of [...counted, ...found.map(([name]) => name)]) changed.add(name);
     if (cds.length) changed.add('PWD');
     const reads = (w: WordToken) => w.dynamic && [...w.value.matchAll(REFERENCE)].some((m) => changed.has(m[2] ?? m[4]));
     const collected = new Map<string, Values[]>();
     const add = (name: string, values: Values) => collected.set(name, [...(collected.get(name) ?? []), values]);
     for (const name of headers) add(name, null);
+    for (const name of counted) add(name, [ARITHMETIC_VALUE]);
     for (const [name, w] of found) {
       const made = mktempAssignment(w, name);
       const values = reads(w) ? null : assignment(w, name, made);
@@ -840,7 +877,10 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     else if (frame.kind === 'case') restore(merge([...frame.ends, now, frame.start]));
     else if (frame.kind === 'loop') restore(merge([frame.entry, now]));
     element = frame.outer;
-    if (frame.kind === 'subshell') return;
+    if (frame.kind === 'subshell') {
+      for (const name of frame.writes) setVar(name, union(valueOf(name), [ARITHMETIC_VALUE]), frame.mode);
+      return;
+    }
     if (frame.fn || frame.mode === 'maybe') restore(merge([frame.start, snapshot()]));
     if (frame.mode === 'and') {
       for (const name of new Set([...frame.start.vars.keys(), ...ctx.vars.keys()])) {
@@ -930,7 +970,7 @@ export function readBash(command: string, { cwd, home, tmpdirs, env, probe, skip
     if (PIPES.has(after)) { next = element.broken ? 'maybe' : 'and'; continue; }
     if (after === '(') {
       if (step.opens) {
-        open({ ...opened(mode, step.func === 'subshell'), kind: 'subshell' });
+        open({ ...opened(mode, step.func === 'subshell'), kind: 'subshell', writes: step.arith !== undefined ? arithmeticWrites(step.arith) : [] });
         next = 'plain';
       }
       continue;
